@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 (psmux fork)
+
+- feat: `run_command` — marker-wrapped execution (pwsh / cmd / posix / fish), polls until done, returns output + exit code; `status: running` + id on timeout
+- feat: `wait_for` — wait for regex, screen idle, or a `run_command` id
+- feat: `send_keys` — strings typed with `send-keys -l`, arrays as key names, `wait_pattern` (new output only) / `wait_idle_ms`
+- fix: `capture_pane` returns exactly N lines (`-S -N` included the whole screen); modes `last` / `visible` / `all`; header with history_size, cursor, size, command
+- fix: re-join soft-wrapped lines (`unwrap`), since psmux ignores `capture-pane -J`
+- fix: removed "ask the user" loops from tool descriptions; usage instructions always sent to the client
+- feat: `new_session` / `new_window` / `split_pane` return pane targets and wait for the prompt
+- feat: `TMUX_MCP_BIN`, auto-fallback to `psmux`, `windowsHide` on all calls
+- refactor: split into `tmux.ts`, `shells.ts`, `wait.ts`; tools use `registerTool` with annotations
+- test: `npm test` end-to-end smoke test against a real tmux/psmux
+
 ## 0.3.3
 
 - docs: highlight always-use-tmux agent observability feature in README

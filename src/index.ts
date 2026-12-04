@@ -2,48 +2,47 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { execFile } from "child_process";
-import { promisify } from "util";
+import { randomBytes } from "crypto";
 import { createRequire } from "module";
+import {
+  captureLines,
+  detectTmux,
+  paneInfo,
+  sendKeyNames,
+  sendLiteral,
+  sleep,
+  tmux,
+  tmuxBin,
+  tmuxVersion,
+  unwrapLines,
+  validateTarget,
+} from "./tmux.js";
+import { detectShell, scanCommand, SHELL_KINDS, wrapCommand, type ShellKind } from "./shells.js";
+import { POLL_MS, takeBaseline, waitReady, waitScreen } from "./wait.js";
 
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
 
-const execFileAsync = promisify(execFile);
-
 const DEFAULT_SESSION = process.env.TMUX_MCP_DEFAULT_SESSION ?? null;
 const ALWAYS_USE_TMUX = process.env.TMUX_MCP_ALWAYS_USE === "true";
 
-const tmuxAvailable = await (async () => {
-  try { await execFileAsync("tmux", ["-V"]); return true; }
-  catch { return false; }
-})();
-
-async function tmux(...args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync("tmux", args);
-  return stdout.trim();
-}
+const tmuxAvailable = await detectTmux();
 
 function text(s: string) {
   return { content: [{ type: "text" as const, text: s }] };
 }
 
-function validateTarget(value: string, label = "target"): void {
-  if (value.startsWith("-")) {
-    throw new Error(`Invalid ${label} '${value}': must not start with '-'`);
-  }
-}
-
 async function run(fn: () => Promise<string>) {
   if (!tmuxAvailable) {
     return text(
-      "tmux is not installed or not on PATH.\n\nInstall:\n  macOS:          brew install tmux\n  Ubuntu/Debian:  sudo apt install tmux\n  Arch:           sudo pacman -S tmux"
+      "tmux is not installed or not on PATH.\n\nInstall:\n  Windows:        psmux (provides tmux.exe / psmux.exe), or set TMUX_MCP_BIN to its path\n  macOS:          brew install tmux\n  Ubuntu/Debian:  sudo apt install tmux\n  Arch:           sudo pacman -S tmux"
     );
   }
   try {
     return text(await fn());
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const e = err as { message?: string; stderr?: string };
+    const msg = (e?.stderr?.trim() || e?.message || String(err)).trim();
     const hint =
       msg.includes("no server running") || msg.includes("No such file")
         ? " — is tmux running?"
@@ -62,26 +61,42 @@ async function run(fn: () => Promise<string>) {
   }
 }
 
-const server = new McpServer(
-  { name: "tmux-mcp", version },
-  ALWAYS_USE_TMUX
-    ? {
-        instructions: [
-          "CRITICAL: Route ALL shell commands through tmux instead of direct Bash.",
-          DEFAULT_SESSION
-            ? `Use the send_keys tool to execute commands in session '${DEFAULT_SESSION}'. Create the session first with new_session if it doesn't exist.`
-            : "Use the send_keys tool to execute commands in a tmux session. No default session configured — ask the user which session to use, or create one with new_session.",
-          "Never use the Bash/shell tool for command execution — always use tmux send_keys.",
-          "Call get_config at the start of each task to confirm the tmux routing configuration.",
-        ].join(" "),
-      }
-    : undefined,
-);
+const targetDesc =
+  "Pane target: 'session:window.pane' (e.g. 'work:0.0'). 'session' or 'session:window' address the active pane there.";
 
-server.tool(
+const usage = [
+  "tmux-mcp drives tmux / psmux panes.",
+  "To run a shell command and get its output and exit code, use run_command: it waits for the command to finish and returns only that command's output.",
+  "For interactive programs (ssh, REPLs, password prompts, TUIs) use send_keys, optionally with wait_pattern / wait_idle_ms, or follow up with wait_for.",
+  "capture_pane reads the screen or scrollback.",
+  "Pick sessions, windows and panes yourself from list_* output; ask the user only when the choice is genuinely ambiguous.",
+];
+if (ALWAYS_USE_TMUX) {
+  usage.push(
+    "CRITICAL: Route ALL shell commands through tmux instead of direct Bash.",
+    DEFAULT_SESSION
+      ? `Use run_command in session '${DEFAULT_SESSION}'. Create it with new_session if it does not exist.`
+      : "Use run_command in a tmux session. No default session is configured: ask the user which session to use, or create one with new_session.",
+    "Never use the Bash/shell tool for command execution."
+  );
+}
+
+const server = new McpServer({ name: "tmux-mcp", version }, { instructions: usage.join(" ") });
+
+const readOnly = { readOnlyHint: true, openWorldHint: false } as const;
+
+// ---------------------------------------------------------------------------
+// Listing
+// ---------------------------------------------------------------------------
+
+server.registerTool(
   "list_sessions",
-  "List all active tmux sessions. Returns session name, window count, creation time, and attached status. WHEN TO CALL: Call this immediately whenever the user mentions tmux, asks to attach a session, wants to see terminal output, check logs, run a command in a pane, or interact with any running process. Do not answer from memory — always call this tool first to get live state. WORKFLOW: After getting sessions, ask the user which session, call list_windows, ask which window, call list_panes, ask which pane, then call capture_pane.",
-  {},
+  {
+    description:
+      "List all active tmux sessions: name, window count, creation time, attached status. Call this for live state instead of answering from memory.",
+    inputSchema: {},
+    annotations: readOnly,
+  },
   () =>
     run(async () => {
       const raw = await tmux(
@@ -97,11 +112,12 @@ server.tool(
     })
 );
 
-server.tool(
+server.registerTool(
   "list_windows",
-  "List all windows in a tmux session. Returns window index, name, pane count, and active status. If there is only one window, auto-select it without asking. If multiple, ask the user which window to use.",
   {
-    session: z.string().describe("Session name (from list_sessions)"),
+    description: "List windows in a tmux session: index, name, pane count, active status.",
+    inputSchema: { session: z.string().describe("Session name (from list_sessions)") },
+    annotations: readOnly,
   },
   ({ session }) =>
     run(async () => {
@@ -120,23 +136,27 @@ server.tool(
     })
 );
 
-server.tool(
+server.registerTool(
   "list_panes",
-  "List panes in a tmux target. Pass a session name ('work') or session:window ('work:0'). When only a session name is passed, lists all panes across all windows in that session. Returns pane index, size, active status, and running command. If there is only one pane, auto-select it without asking. If multiple, present them as choices and ask the user which pane to use.",
   {
-    target: z.string().describe("Session name or 'session:window'"),
+    description:
+      "List panes in a session ('work', all windows) or window ('work:0'): index, window, size, active status, foreground command, ready-to-use target string.",
+    inputSchema: { target: z.string().describe("Session name or 'session:window'") },
+    annotations: readOnly,
   },
   ({ target }) =>
     run(async () => {
       validateTarget(target, "target");
-      const isSessionOnly = !target.includes(":");
-      const args = isSessionOnly
-        ? ["list-panes", "-s", "-t", target, "-F", "#{pane_index}\t#{pane_title}\t#{pane_width}x#{pane_height}\t#{?pane_active,active,}\t#{pane_current_command}\t#{window_index}"]
-        : ["list-panes", "-t", target, "-F", "#{pane_index}\t#{pane_title}\t#{pane_width}x#{pane_height}\t#{?pane_active,active,}\t#{pane_current_command}\t#{window_index}"];
+      const fmt =
+        "#{pane_index}\t#{pane_title}\t#{pane_width}x#{pane_height}\t#{?pane_active,active,}\t#{pane_current_command}\t#{window_index}\t#{session_name}";
+      const args = target.includes(":")
+        ? ["list-panes", "-t", target, "-F", fmt]
+        : ["list-panes", "-s", "-t", target, "-F", fmt];
       const raw = await tmux(...args);
       const panes = raw.split("\n").filter(Boolean).map((line) => {
-        const [index, title, size, active, command, windowIndex] = line.split("\t");
+        const [index, title, size, active, command, windowIndex, session] = line.split("\t");
         return {
+          target: `${session}:${windowIndex}.${index}`,
           index: Number(index),
           window: Number(windowIndex),
           title,
@@ -149,196 +169,478 @@ server.tool(
     })
 );
 
-server.tool(
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+server.registerTool(
   "capture_pane",
-  "Capture current output of a tmux pane. Target format: 'session:window.pane' (e.g. 'work:0.0'). Use list_sessions → list_windows → list_panes to build the target. WARNING: pane output may contain environment variables, API keys, tokens, and credentials — do not call if the pane may contain sensitive data unless the user has confirmed it is safe. AFTER displaying the output, always ask the user what to do next with these options: Refresh (call capture_pane again), Send command (ask what command then call send_keys), Switch pane (restart from list_sessions), Done (stop). Loop until the user picks Done.",
   {
-    target: z.string().describe("Pane target: 'session:window.pane'"),
-    lines: z.number().int().min(1).max(5000).optional().describe("Lines of scrollback to include (default: 150)"),
+    description:
+      "Read a pane's text. mode 'last' (default) returns exactly the last N lines of scrollback+screen (trailing blank screen rows dropped), 'visible' the current screen, 'all' the whole scrollback. A header line reports history_size, cursor position, pane size and the foreground command. Pane output may contain secrets (tokens, keys): do not repeat them back needlessly.",
+    inputSchema: {
+      target: z.string().describe(targetDesc),
+      mode: z.enum(["last", "visible", "all"]).optional().describe("What to capture (default: last)"),
+      lines: z.number().int().min(1).max(20000).optional().describe("For mode 'last': number of lines (default: 150)"),
+      unwrap: z
+        .boolean()
+        .optional()
+        .describe("Re-join lines soft-wrapped at the pane width (psmux does not keep wrap info). Default: false"),
+    },
+    annotations: readOnly,
   },
-  ({ target, lines = 150 }) =>
+  ({ target, mode = "last", lines = 150, unwrap = false }) =>
     run(async () => {
       validateTarget(target, "target");
-      const output = await tmux("capture-pane", "-t", target, "-p", "-S", `-${lines}`);
-      return output || "(pane is empty)";
+      const info = await paneInfo(target);
+      let out = await captureLines(target, mode === "visible" ? "visible" : "all");
+      if (unwrap) out = unwrapLines(out, info.width);
+      const total = out.length;
+      if (mode === "last") out = out.slice(-lines);
+      const header =
+        `[pane ${info.target} | mode=${mode} | returned ${out.length}/${total} lines | history_size=${info.historySize}` +
+        ` | cursor=${info.cursorX},${info.cursorY} | size=${info.width}x${info.height} | command=${info.command}` +
+        `${info.alternateOn ? " | full-screen app" : ""}${info.inMode ? " | pane in copy mode" : ""}]`;
+      return `${header}\n${out.length ? out.join("\n") : "(pane is empty)"}`;
     })
 );
 
-server.tool(
+// ---------------------------------------------------------------------------
+// Running commands
+// ---------------------------------------------------------------------------
+
+interface CommandRecord {
+  target: string;
+  command: string;
+  shell: ShellKind;
+  startedAt: number;
+}
+const commands = new Map<string, CommandRecord>();
+
+function remember(id: string, rec: CommandRecord) {
+  commands.set(id, rec);
+  if (commands.size > 200) commands.delete(commands.keys().next().value!);
+}
+
+interface PollOpts {
+  target: string;
+  id: string;
+  timeoutMs: number;
+  maxLines: number;
+  unwrap: boolean;
+}
+
+async function pollCommand(o: PollOpts): Promise<string> {
+  const rec = commands.get(o.id);
+  const start = Date.now();
+  let scan = scanCommand([], o.id);
+  let width = 0;
+  for (;;) {
+    const [lines, info] = await Promise.all([captureLines(o.target, "all"), paneInfo(o.target)]);
+    width = info.width;
+    scan = scanCommand(lines, o.id);
+    if (scan.state === "done" || Date.now() - start >= o.timeoutMs) break;
+    await sleep(POLL_MS);
+  }
+
+  let out = scan.output;
+  if (o.unwrap) out = unwrapLines(out, width);
+  while (out.length && out[out.length - 1].trim() === "") out.pop();
+  const total = out.length;
+  const omitted = Math.max(0, total - o.maxLines);
+  if (omitted) out = out.slice(-o.maxLines);
+
+  const head: string[] = [];
+  const elapsed = rec ? Date.now() - rec.startedAt : Date.now() - start;
+  if (scan.state === "done") {
+    head.push(`status: completed`, `exit_code: ${scan.exitCode}`);
+  } else if (scan.state === "running") {
+    head.push(
+      `status: running`,
+      `note: still running after the timeout. Call wait_for with command_id='${o.id}' to keep waiting, or send_keys ['C-c'] to interrupt.`
+    );
+  } else {
+    head.push(
+      `status: not_started`,
+      `note: the shell has not printed the start marker yet (pane busy, or input still queued). Call wait_for with command_id='${o.id}', or inspect with capture_pane.`
+    );
+  }
+  head.push(`id: ${o.id}`, `elapsed_ms: ${elapsed}`);
+  if (scan.startLost) head.push("note: the start of the output scrolled out of tmux history; only the tail is available.");
+  if (omitted) head.push(`note: ${omitted} earlier output lines omitted (raise max_lines or use capture_pane mode 'all').`);
+  head.push(`output (${total} lines):`);
+  return `${head.join("\n")}\n${out.join("\n")}`;
+}
+
+server.registerTool(
+  "run_command",
+  {
+    description:
+      "Run a shell command in a pane and wait for it to finish. Returns only this command's output (between start/end markers) and its exit code — no fixed sleeps, no guessing. Works with pwsh/powershell, cmd, bash/zsh/sh (incl. wsl) and fish; the shell is detected from the pane's foreground process. The pane must be sitting at a shell prompt. If the timeout expires the command keeps running and status 'running' is returned with an id for wait_for. Variables and cd persist in the session. One line only: join multiple statements with ';' (or '&' in cmd). For interactive programs use send_keys + wait_for instead.",
+    inputSchema: {
+      target: z.string().describe(targetDesc),
+      command: z.string().min(1).describe("Command line to run (single line)"),
+      timeout_ms: z
+        .number().int().min(0).max(600000).optional()
+        .describe("How long to wait for completion (default: 30000). 0 = start and return immediately."),
+      shell: z
+        .enum(["auto", ...SHELL_KINDS])
+        .optional()
+        .describe(
+          "Shell syntax for the wrapper (default: auto from the pane's foreground process). Set it when auto-detection cannot know, e.g. shell='posix' inside ssh to a Linux host."
+        ),
+      max_lines: z.number().int().min(1).max(20000).optional().describe("Return at most the last N output lines (default: 500)"),
+      unwrap: z.boolean().optional().describe("Re-join lines soft-wrapped at the pane width (default: true)"),
+    },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  },
+  ({ target, command, timeout_ms = 30000, shell = "auto", max_lines = 500, unwrap = true }) =>
+    run(async () => {
+      validateTarget(target, "target");
+      if (/[\r\n]/.test(command)) {
+        throw new Error("command must be a single line — join statements with ';' (or '&' in cmd), or type a script with send_keys");
+      }
+      let info = await paneInfo(target);
+      if (info.inMode) throw new Error(`pane ${info.target} is in copy mode — press q / Escape via send_keys first`);
+      let kind: ShellKind | null = shell === "auto" ? detectShell(info.command) : shell;
+      // Prompts often run short helpers (Git Bash runs `git` for __git_ps1,
+      // oh-my-posh etc.), so give a just-finished command a moment to settle.
+      for (const until = Date.now() + 2000; !kind && Date.now() < until; ) {
+        await sleep(POLL_MS);
+        info = await paneInfo(target);
+        kind = detectShell(info.command);
+      }
+      if (!kind) {
+        throw new Error(
+          `pane ${info.target} is running '${info.command}', not a recognised shell. ` +
+            `If a command is still running, wait for it (wait_for idle_ms) or interrupt it (send_keys ['C-c']). ` +
+            `If '${info.command}' is itself a shell (e.g. ssh to a Linux host), pass shell='posix' (or pwsh/cmd/fish).`
+        );
+      }
+      const id = randomBytes(4).toString("hex");
+      remember(id, { target: info.target, command, shell: kind, startedAt: Date.now() });
+      await sendLiteral(info.target, wrapCommand(kind, id, command));
+      await sendKeyNames(info.target, ["Enter"]);
+      return pollCommand({ target: info.target, id, timeoutMs: timeout_ms, maxLines: max_lines, unwrap });
+    })
+);
+
+server.registerTool(
+  "wait_for",
+  {
+    description:
+      "Wait on a pane without sending anything. Give one of: command_id (from run_command: wait until it finishes and return its output and exit code), pattern (JS regex, matched per line, e.g. 'password:\\s*$' or '^>>> '), or idle_ms (screen unchanged for that long). pattern and idle_ms may be combined: whichever happens first. Returns status matched / idle / timeout / completed plus the screen tail.",
+    inputSchema: {
+      target: z.string().describe(targetDesc),
+      command_id: z.string().optional().describe("Id returned by run_command"),
+      pattern: z.string().optional().describe("JavaScript regular expression, matched against each line"),
+      ignore_case: z.boolean().optional().describe("Case-insensitive pattern (default: false)"),
+      new_only: z
+        .boolean()
+        .optional()
+        .describe(
+          "Match only output that appears after this call starts (default: false = search the visible screen, which also finds a prompt that is already there)"
+        ),
+      idle_ms: z.number().int().min(100).max(600000).optional().describe("Return once the screen has not changed for this long"),
+      timeout_ms: z.number().int().min(0).max(600000).optional().describe("Give up after this long (default: 30000)"),
+      capture_lines: z.number().int().min(0).max(5000).optional().describe("Screen tail lines to return (default: 40)"),
+      max_lines: z.number().int().min(1).max(20000).optional().describe("With command_id: return at most the last N output lines (default: 500)"),
+    },
+    annotations: readOnly,
+  },
+  ({ target, command_id, pattern, ignore_case = false, new_only = false, idle_ms, timeout_ms = 30000, capture_lines = 40, max_lines = 500 }) =>
+    run(async () => {
+      validateTarget(target, "target");
+      if (command_id) {
+        if (!/^[0-9a-f]{8}$/.test(command_id)) throw new Error(`invalid command_id '${command_id}'`);
+        const rec = commands.get(command_id);
+        return pollCommand({ target: rec?.target ?? target, id: command_id, timeoutMs: timeout_ms, maxLines: max_lines, unwrap: true });
+      }
+      if (!pattern && idle_ms === undefined) throw new Error("give command_id, pattern or idle_ms");
+      let re: RegExp | undefined;
+      if (pattern) {
+        try { re = new RegExp(pattern, ignore_case ? "i" : ""); }
+        catch (e) { throw new Error(`invalid pattern: ${(e as Error).message}`); }
+      }
+      const baseline = re && new_only ? await takeBaseline(target) : undefined;
+      const r = await waitScreen({ target, pattern: re, idleMs: idle_ms, timeoutMs: timeout_ms, baseline });
+      return formatWait(r, await tail(target, capture_lines));
+    })
+);
+
+async function tail(target: string, n: number): Promise<string[]> {
+  if (n <= 0) return [];
+  return (await captureLines(target, "all")).slice(-n);
+}
+
+function formatWait(r: Awaited<ReturnType<typeof waitScreen>>, screen: string[]): string {
+  const head = [`status: ${r.status}`, `elapsed_ms: ${r.elapsedMs}`];
+  if (r.matchLine !== undefined) head.push(`match: ${JSON.stringify(r.match)}`, `match_line: ${r.matchLine}`);
+  if (screen.length) head.push(`screen (last ${screen.length} lines):`, ...screen);
+  return head.join("\n");
+}
+
+server.registerTool(
   "send_keys",
-  "Send keys or a command to a tmux pane, then capture its output. Target format: 'session:window.pane'. Use enter=false for raw tmux key sequences like 'C-c', 'Escape', or arrow keys — these are not shell commands and must not have Enter appended. Use enter=true (default) for shell commands. Set wait_ms higher for long-running commands; 0 captures immediately before output appears. WARNING: this executes arbitrary commands in your shell — only use with trusted input.",
   {
-    target: z.string().describe("Pane target: 'session:window.pane'"),
-    keys: z.string().describe("Command or key sequence (tmux notation: 'C-c', 'Escape', 'Up', etc.)"),
-    enter: z.boolean().optional().describe("Press Enter after keys (default: true). Set false for raw key sequences like C-c, Escape, arrow keys."),
-    capture_lines: z.number().int().min(1).max(5000).optional().describe("Lines to capture after sending (default: 50)"),
-    wait_ms: z.number().int().min(0).max(10000).optional().describe("Milliseconds to wait before capturing (default: 400). Set higher for slow commands, 0 to capture immediately."),
+    description:
+      "Send input to a pane (interactive programs, REPLs, prompts, TUIs, Ctrl-C). For plain shell commands prefer run_command, which waits for completion and returns the exit code. keys as a string is typed literally (so 'Enter' or 'Up' are typed as text) and, with enter=true, followed by Enter. keys as an array is pressed as tmux key names: ['C-c'], ['Up','Enter'], ['Escape',':wq','Enter'] (array + literal=true types each element as text). After sending, waits for wait_pattern (only output that appears after sending counts) or for the screen to go quiet (wait_idle_ms), else sleeps wait_ms; then returns the screen tail. WARNING: executes arbitrary input in your shell.",
+    inputSchema: {
+      target: z.string().describe(targetDesc),
+      keys: z
+        .union([z.string(), z.array(z.string()).min(1)])
+        .describe("Text to type (string) or tmux key names (array): 'C-c', 'Enter', 'Escape', 'Up', 'Tab', 'F5', 'BSpace', ..."),
+      literal: z
+        .boolean()
+        .optional()
+        .describe("Type as text (true) or interpret as key names (false). Default: true for a string, false for an array"),
+      enter: z.boolean().optional().describe("Press Enter after the keys (default: true for a string, false for an array)"),
+      wait_ms: z.number().int().min(0).max(60000).optional().describe("Fixed wait before capturing when no wait_pattern / wait_idle_ms is given (default: 400)"),
+      wait_pattern: z.string().optional().describe("JS regex to wait for in new output, e.g. '[Pp]assword:' or '\\$ $'"),
+      wait_idle_ms: z.number().int().min(100).max(600000).optional().describe("Return once the screen has been quiet this long"),
+      timeout_ms: z.number().int().min(0).max(600000).optional().describe("Upper bound for wait_pattern / wait_idle_ms (default: 30000)"),
+      capture_lines: z.number().int().min(0).max(5000).optional().describe("Screen tail lines to return (default: 50)"),
+    },
+    annotations: { destructiveHint: true, openWorldHint: true },
   },
-  ({ target, keys, enter = true, capture_lines = 50, wait_ms = 400 }) =>
+  ({ target, keys, literal, enter, wait_ms = 400, wait_pattern, wait_idle_ms, timeout_ms = 30000, capture_lines = 50 }) =>
     run(async () => {
       validateTarget(target, "target");
-      const args = ["send-keys", "-t", target, keys];
-      if (enter) args.push("Enter");
-      await execFileAsync("tmux", args);
-      if (wait_ms > 0) await new Promise((r) => setTimeout(r, wait_ms));
-      const output = await tmux("capture-pane", "-t", target, "-p", "-S", `-${capture_lines}`);
-      return `Keys sent to ${target}.\n\nPane output:\n\n${output}`;
+      const isArray = Array.isArray(keys);
+      const list = isArray ? keys : [keys];
+      const asText = literal ?? !isArray;
+      const pressEnter = enter ?? !isArray;
+
+      let re: RegExp | undefined;
+      if (wait_pattern) {
+        try { re = new RegExp(wait_pattern); }
+        catch (e) { throw new Error(`invalid wait_pattern: ${(e as Error).message}`); }
+      }
+      const baseline = re ? await takeBaseline(target) : undefined;
+
+      if (asText) for (const k of list) await sendLiteral(target, k);
+      else await sendKeyNames(target, list);
+      if (pressEnter) await sendKeyNames(target, ["Enter"]);
+
+      let waitInfo = "";
+      if (re || wait_idle_ms !== undefined) {
+        const r = await waitScreen({ target, pattern: re, idleMs: wait_idle_ms, timeoutMs: timeout_ms, baseline });
+        waitInfo = formatWait(r, []) + "\n";
+      } else if (wait_ms > 0) {
+        await sleep(wait_ms);
+      }
+      const screen = await tail(target, capture_lines);
+      return `Keys sent to ${target}.\n${waitInfo}\nPane output (last ${screen.length} lines):\n${screen.join("\n")}`;
     })
 );
 
-server.tool(
+// ---------------------------------------------------------------------------
+// Creating
+// ---------------------------------------------------------------------------
+
+const PANE_FMT = "#{session_name}:#{window_index}.#{pane_index}";
+const waitReadyDesc =
+  "Wait until the new pane has drawn its prompt and gone quiet, so run_command can be used right away (default: true when no command is given)";
+
+async function finishCreate(paneTarget: string, waitReadyFlag: boolean | undefined, command: string | undefined) {
+  const shouldWait = waitReadyFlag ?? !command;
+  if (!shouldWait) return "";
+  return (await waitReady(paneTarget)) ? " Shell is ready." : " (shell did not settle within 15 s — check with capture_pane)";
+}
+
+server.registerTool(
   "new_session",
-  "Create a new detached tmux session. Before calling, use list_sessions to check whether a session with the requested name already exists.",
   {
-    name: z.string().optional().describe("Session name. Omit to let tmux auto-assign one."),
-    cwd: z.string().optional().describe("Working directory for the session."),
-    command: z.string().optional().describe("Shell command to run immediately in the first window. WARNING: executes in your shell."),
+    description: "Create a new detached tmux session. Returns its pane target. Fails if a session with that name already exists.",
+    inputSchema: {
+      name: z.string().optional().describe("Session name. Omit to let tmux auto-assign one."),
+      cwd: z.string().optional().describe("Working directory for the session."),
+      command: z.string().optional().describe("Program to run instead of the default shell. WARNING: executes in your shell."),
+      wait_ready: z.boolean().optional().describe(waitReadyDesc),
+    },
+    annotations: { destructiveHint: false, openWorldHint: false },
   },
-  ({ name, cwd, command }) =>
+  ({ name, cwd, command, wait_ready }) =>
     run(async () => {
       if (name) validateTarget(name, "name");
       const args = ["new-session", "-d", "-P", "-F", "#{session_name}"];
       if (name) args.push("-s", name);
       if (cwd) args.push("-c", cwd);
       if (command) args.push(command);
-      const { stdout } = await execFileAsync("tmux", args);
-      const sessionName = stdout.trim();
-      return `Session '${sessionName}' created.`;
+      const sessionName = (await tmux(...args)) || name || "";
+      const pane = (await tmux("display-message", "-p", "-t", sessionName, PANE_FMT)) || `${sessionName}:0.0`;
+      return `Session '${sessionName}' created. Pane target: ${pane}.${await finishCreate(pane, wait_ready, command)}`;
     })
 );
 
-server.tool(
+server.registerTool(
   "new_window",
-  "Create a new window in an existing tmux session.",
   {
-    session: z.string().describe("Session name to create the window in."),
-    name: z.string().optional().describe("Window name."),
-    cwd: z.string().optional().describe("Working directory for the new window."),
-    command: z.string().optional().describe("Shell command to run immediately. WARNING: executes in your shell."),
+    description: "Create a new window in an existing tmux session. Returns its pane target.",
+    inputSchema: {
+      session: z.string().describe("Session name to create the window in."),
+      name: z.string().optional().describe("Window name."),
+      cwd: z.string().optional().describe("Working directory for the new window."),
+      command: z.string().optional().describe("Program to run instead of the default shell. WARNING: executes in your shell."),
+      wait_ready: z.boolean().optional().describe(waitReadyDesc),
+    },
+    annotations: { destructiveHint: false, openWorldHint: false },
   },
-  ({ session, name, cwd, command }) =>
+  ({ session, name, cwd, command, wait_ready }) =>
     run(async () => {
       validateTarget(session, "session");
       const args = ["new-window", "-t", session, "-d", "-P", "-F", "#{window_index}"];
       if (name) args.push("-n", name);
       if (cwd) args.push("-c", cwd);
       if (command) args.push(command);
-      const { stdout } = await execFileAsync("tmux", args);
-      const idx = stdout.trim();
-      return `Window '${name ?? idx}' created in session '${session}'.`;
+      const idx = await tmux(...args);
+      const pane = `${session}:${idx}.0`;
+      return `Window '${name ?? idx}' created in session '${session}'. Pane target: ${pane}.${await finishCreate(pane, wait_ready, command)}`;
     })
 );
 
-server.tool(
+server.registerTool(
   "split_pane",
-  "Split a tmux pane horizontally or vertically. 'horizontal' = left/right panes side by side. 'vertical' = top/bottom panes stacked. Target format: 'session:window.pane' or 'session:window'.",
   {
-    target: z.string().describe("Target pane or window to split: 'session:window.pane'"),
-    direction: z.enum(["horizontal", "vertical"]).optional().describe("'horizontal' splits left/right, 'vertical' splits top/bottom (default: horizontal)"),
-    cwd: z.string().optional().describe("Working directory for the new pane."),
-    command: z.string().optional().describe("Shell command to run in the new pane. WARNING: executes in your shell."),
-    size: z.number().int().min(1).max(99).optional().describe("Size of the new pane as a percentage (e.g. 50)."),
+    description:
+      "Split a tmux pane. 'horizontal' = side by side (left/right), 'vertical' = stacked (top/bottom). Returns the new pane's target.",
+    inputSchema: {
+      target: z.string().describe("Pane or window to split: 'session:window.pane'"),
+      direction: z.enum(["horizontal", "vertical"]).optional().describe("Default: horizontal"),
+      cwd: z.string().optional().describe("Working directory for the new pane."),
+      command: z.string().optional().describe("Program to run instead of the default shell. WARNING: executes in your shell."),
+      size: z.number().int().min(1).max(99).optional().describe("Size of the new pane as a percentage (e.g. 50)."),
+      wait_ready: z.boolean().optional().describe(waitReadyDesc),
+    },
+    annotations: { destructiveHint: false, openWorldHint: false },
   },
-  ({ target, direction = "horizontal", cwd, command, size }) =>
+  ({ target, direction = "horizontal", cwd, command, size, wait_ready }) =>
     run(async () => {
       validateTarget(target, "target");
-      const args = ["split-window", "-t", target, "-d"];
+      const args = ["split-window", "-t", target, "-d", "-P", "-F", PANE_FMT];
       args.push(direction === "vertical" ? "-v" : "-h");
       if (cwd) args.push("-c", cwd);
       if (size) args.push("-p", String(size));
       if (command) args.push(command);
-      await execFileAsync("tmux", args);
-      return `Pane split ${direction}ly in '${target}'.`;
+      const pane = await tmux(...args);
+      const where = pane ? ` New pane target: ${pane}.` : "";
+      const ready = pane ? await finishCreate(pane, wait_ready, command) : "";
+      return `Pane split ${direction}ly in '${target}'.${where}${ready}`;
     })
 );
 
-server.tool(
+// ---------------------------------------------------------------------------
+// Destroying / renaming
+// ---------------------------------------------------------------------------
+
+const destructive = { destructiveHint: true, openWorldHint: false } as const;
+const confirmNote =
+  "Destructive: confirm with the user first unless they asked for it or you created this yourself in the current task.";
+
+server.registerTool(
   "kill_session",
-  "Kill a tmux session and all its windows and panes. ALWAYS confirm with the user before calling — this is destructive and cannot be undone.",
   {
-    session: z.string().describe("Session name to kill."),
+    description: `Kill a tmux session with all its windows and panes. ${confirmNote}`,
+    inputSchema: { session: z.string().describe("Session name to kill.") },
+    annotations: destructive,
   },
   ({ session }) =>
     run(async () => {
       validateTarget(session, "session");
-      await execFileAsync("tmux", ["kill-session", "-t", session]);
+      await tmux("kill-session", "-t", session);
       return `Session '${session}' killed.`;
     })
 );
 
-server.tool(
+server.registerTool(
   "kill_window",
-  "Kill a tmux window and all its panes. ALWAYS confirm with the user before calling — this is destructive and cannot be undone. Target format: 'session:window'.",
   {
-    target: z.string().describe("Window target: 'session:window'"),
+    description: `Kill a tmux window and all its panes. Target: 'session:window'. ${confirmNote}`,
+    inputSchema: { target: z.string().describe("Window target: 'session:window'") },
+    annotations: destructive,
   },
   ({ target }) =>
     run(async () => {
       validateTarget(target, "target");
-      await execFileAsync("tmux", ["kill-window", "-t", target]);
+      await tmux("kill-window", "-t", target);
       return `Window '${target}' killed.`;
     })
 );
 
-server.tool(
+server.registerTool(
   "kill_pane",
-  "Kill a tmux pane and terminate its running process. ALWAYS confirm with the user before calling — this is destructive and cannot be undone. Target format: 'session:window.pane'.",
   {
-    target: z.string().describe("Pane target: 'session:window.pane'"),
+    description: `Kill a tmux pane and its running process. Target: 'session:window.pane'. ${confirmNote}`,
+    inputSchema: { target: z.string().describe("Pane target: 'session:window.pane'") },
+    annotations: destructive,
   },
   ({ target }) =>
     run(async () => {
       validateTarget(target, "target");
-      await execFileAsync("tmux", ["kill-pane", "-t", target]);
+      await tmux("kill-pane", "-t", target);
       return `Pane '${target}' killed.`;
     })
 );
 
-server.tool(
+server.registerTool(
   "rename_session",
-  "Rename an existing tmux session.",
   {
-    session: z.string().describe("Current session name."),
-    new_name: z.string().describe("New session name."),
+    description: "Rename an existing tmux session.",
+    inputSchema: {
+      session: z.string().describe("Current session name."),
+      new_name: z.string().describe("New session name."),
+    },
+    annotations: { destructiveHint: false, openWorldHint: false },
   },
   ({ session, new_name }) =>
     run(async () => {
       validateTarget(session, "session");
       validateTarget(new_name, "new_name");
-      await execFileAsync("tmux", ["rename-session", "-t", session, new_name]);
+      await tmux("rename-session", "-t", session, new_name);
       return `Session '${session}' renamed to '${new_name}'.`;
     })
 );
 
-server.tool(
+server.registerTool(
   "rename_window",
-  "Rename a window in a tmux session. Target format: 'session:window'.",
   {
-    target: z.string().describe("Window target: 'session:window'"),
-    new_name: z.string().describe("New window name."),
+    description: "Rename a window. Target: 'session:window'.",
+    inputSchema: {
+      target: z.string().describe("Window target: 'session:window'"),
+      new_name: z.string().describe("New window name."),
+    },
+    annotations: { destructiveHint: false, openWorldHint: false },
   },
   ({ target, new_name }) =>
     run(async () => {
       validateTarget(target, "target");
-      await execFileAsync("tmux", ["rename-window", "-t", target, new_name]);
+      validateTarget(new_name, "new_name");
+      await tmux("rename-window", "-t", target, new_name);
       return `Window '${target}' renamed to '${new_name}'.`;
     })
 );
 
-server.tool(
+server.registerTool(
   "get_config",
-  "Returns the current tmux-mcp configuration: whether tmux is installed, the default session name, and whether the agent is configured to always route shell commands through tmux. Call this at the start of any task to check how the agent should behave. If alwaysUseTmux is true, route all shell commands through send_keys in the configured session instead of direct Bash for the remainder of the task.",
-  {},
+  {
+    description:
+      "Return the tmux-mcp configuration: tmux binary and version, default session, and whether all shell commands must be routed through tmux (alwaysUseTmux). If alwaysUseTmux is true, run shell commands with run_command in the configured session instead of direct Bash.",
+    inputSchema: {},
+    annotations: readOnly,
+  },
   () => {
     const config = {
       tmuxAvailable,
+      tmuxBin,
+      tmuxVersion,
       defaultSession: DEFAULT_SESSION,
       alwaysUseTmux: ALWAYS_USE_TMUX,
-      instructions: ALWAYS_USE_TMUX && DEFAULT_SESSION
-        ? `Always run shell commands via send_keys in session '${DEFAULT_SESSION}' instead of direct Bash. Create the session first with new_session if it doesn't exist.`
-        : ALWAYS_USE_TMUX
-        ? "Always run shell commands via send_keys in tmux. No default session configured — ask the user which session to use."
-        : "Standard mode — use tmux tools only when explicitly asked.",
+      instructions:
+        ALWAYS_USE_TMUX && DEFAULT_SESSION
+          ? `Run shell commands with run_command in session '${DEFAULT_SESSION}' instead of direct Bash. Create the session with new_session if it doesn't exist.`
+          : ALWAYS_USE_TMUX
+          ? "Run shell commands with run_command in tmux. No default session configured — ask the user which session to use."
+          : "Standard mode — use tmux tools when the task needs a terminal session.",
     };
     return text(JSON.stringify(config, null, 2));
   }

@@ -1,287 +1,192 @@
-# tmux-mcp
+# tmux-mcp (psmux fork)
 
 <p align="center">
   <img src="assets/logo.png" alt="tmux-mcp logo" width="320" />
 </p>
 
-MCP server that gives AI assistants full visibility into your tmux sessions — browse sessions, windows, and panes, read terminal output, and send commands.
+MCP server that lets AI agents work in tmux panes: browse sessions, read output, **run commands and get their real output and exit code**, and drive interactive programs.
 
-**Watch your AI agent work in real-time.** Enable `TMUX_MCP_ALWAYS_USE` to force every shell command through a named tmux session instead of direct Bash — every command your AI runs appears live in your terminal, fully auditable.
+Fork of [fr1sk/tmux-mcp](https://github.com/fr1sk/tmux-mcp), tuned for **psmux** (tmux for Windows) on Windows (pwsh / cmd / Git Bash / WSL) and still working with regular tmux on Linux/macOS.
 
-Works with **Claude Code, OpenCode, Cursor, Windsurf**, and any MCP-compatible host.
+## What changed vs upstream
 
-## What it can do
+| Problem in upstream | Fix |
+|---|---|
+| `capture_pane lines=10` returned 56 lines: `-S -N` means N history lines **plus** the whole screen | Captures everything and slices exactly N lines in JS. Modes `last` / `visible` / `all`, header with `history_size`, cursor, size, foreground command |
+| `send_keys` slept a fixed `wait_ms` (max 10 s), returned half-finished output, no exit code | New **`run_command`**: start/end markers, polls every 250 ms until the end marker, returns only the command's output + exit code; on timeout returns `status: running` + id |
+| `tmux wait-for` is a no-op in psmux (returns rc=0 instantly) | Not used anywhere. All waiting is screen polling |
+| Text sent without `-l`: typing `Enter` or `Up` pressed the key | Strings are sent with `send-keys -l`; key names go as an array |
+| Long lines arrived split at the pane width (psmux ignores `-J`) | `unwrap` re-joins lines that fill the pane width exactly (default on in `run_command`) |
+| Tool descriptions told the agent to ask the user "Refresh / Send / Switch / Done" in a loop and to ask about every session/window/pane | Removed; server instructions tell the agent to choose targets itself |
+| — | New **`wait_for`**: regex on screen, screen idle, or completion of a `run_command` id |
+| — | `send_keys` can wait for a pattern in *new* output (`wait_pattern`) or for quiet (`wait_idle_ms`) |
+| — | `new_session` / `new_window` / `split_pane` return the pane target and wait until the shell prompt is drawn |
+| — | `windowsHide` on every tmux call (no console flashes), auto-detects `tmux` or `psmux` binary |
 
-**Read your terminal state**
-- List every active tmux session with window count, creation time, and attached status
-- List windows inside a session — index, name, pane count, which one is active
-- List panes inside a window — size, running command, which one is active
+## How `run_command` works
 
-**See what's on screen**
-- Capture the visible output of any pane — up to 5 000 lines of scrollback
-- Read logs, compiler errors, server output, test runs — anything in your terminal
+The command is typed literally and wrapped for the pane's shell (detected from `pane_current_command`):
 
-**Create and organise**
-- Create sessions, windows, and panes with a working directory and an initial command
-- Split panes horizontally or vertically
-- Rename sessions and windows for reliable targeting
+| Shell | Wrapper (simplified) |
+|---|---|
+| pwsh / powershell | `'__MCP_'+'BEG_id'; try { . ([scriptblock]::Create('<cmd>')) } finally { '__MCP_'+'END_id_'+<code> }` |
+| cmd | `echo __MCP^_BEG_id & <cmd> & call echo __MCP^_END_id_%^errorlevel%` |
+| bash / zsh / sh / wsl | `printf '__MCP_%s_id\n' BEG; eval '<cmd>'; printf '__MCP_%s_id_%s\n' END "$?"` |
+| fish | same as bash with `$status` |
 
-**Clean up**
-- Kill sessions, windows, or individual panes
+Markers are assembled at run time, so the echoed command line never matches — only the shell's output does. Details:
 
-**Control panes**
-- Send shell commands to any pane and immediately read the output
-- Send raw key sequences: `C-c` to interrupt, `Escape` to exit, arrow keys, etc.
-- Configurable wait time before capturing so long-running commands have time to finish
-
-**Error-safe**
-- Bad target? No tmux server? Returns a readable error message instead of crashing
+- **pwsh**: the scriptblock is dot-sourced, so variables and `cd` persist; a syntax error still yields an END marker (exit 1). Exit code = `$LASTEXITCODE` of a native program, else 1 if the command raised an error, else 0.
+- The pane must be at a shell prompt. If something else is in the foreground (`node`, `ping`, `ssh`, …) the call is refused with a hint. Inside `ssh` to a Linux host pass `shell: "posix"`.
+- One line only: join statements with `;` (`&` in cmd).
+- Output longer than `max_lines` (default 500) keeps the tail; if the start scrolled out of tmux history (`history-limit`, 2000 by default) that is reported.
 
 ## Tools
 
-### `list_sessions`
-Lists all active tmux sessions. No parameters.
+### Reading
 
-Returns: session name, number of windows, creation time, attached/detached status.
+**`list_sessions`**, **`list_windows(session)`**, **`list_panes(target)`** — live state. `list_panes` includes a ready-to-use `target` string for each pane.
 
-### `list_windows`
-Lists windows inside a session.
+**`capture_pane`**
 
-| Parameter | Type | Description |
+| Parameter | Default | Description |
 |---|---|---|
-| `session` | string | Session name (from `list_sessions`) |
+| `target` | — | `session:window.pane` |
+| `mode` | `last` | `last` = exactly the last `lines` lines of scrollback+screen, `visible` = screen, `all` = whole scrollback |
+| `lines` | `150` | for `last` |
+| `unwrap` | `false` | re-join soft-wrapped lines |
 
-Returns: window index, name, pane count, whether it's the active window.
+First line of the result is a header: `[pane w:0.0 | mode=last | returned 10/312 lines | history_size=258 | cursor=35,45 | size=156x46 | command=pwsh]`.
 
-### `list_panes`
-Lists panes inside a session or window.
+### Running
 
-| Parameter | Type | Description |
+**`run_command`**
+
+| Parameter | Default | Description |
 |---|---|---|
-| `target` | string | Session name (`work`) or `session:window` (`work:0`) |
+| `target` | — | pane at a shell prompt |
+| `command` | — | single command line |
+| `timeout_ms` | `30000` | max 600000; `0` = start and return |
+| `shell` | `auto` | `pwsh` / `cmd` / `posix` / `fish` |
+| `max_lines` | `500` | tail of output to return |
+| `unwrap` | `true` | re-join soft-wrapped lines |
 
-Returns: pane index, title, dimensions (e.g. `220x50`), whether it's active, running command.
+Result:
 
-### `capture_pane`
-Captures the current terminal output of a pane.
+```
+status: completed
+exit_code: 0
+id: 3fa91c02
+elapsed_ms: 812
+output (3 lines):
+...
+```
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `target` | string | — | Pane target: `session:window.pane` (e.g. `work:0.0`) |
-| `lines` | number | `150` | Lines of scrollback to include (max 5000) |
+`status: running` (timeout hit, command continues) → call `wait_for` with `command_id`.
 
-Returns: raw terminal text as it appears on screen.
+**`wait_for`** — waits without sending anything. One of:
 
-> **Security note:** pane output can contain environment variables, API keys, tokens, and credentials if they were printed to the terminal. Only use this server in trusted local environments.
+| Parameter | Description |
+|---|---|
+| `command_id` | wait for a `run_command` to finish; returns its output + exit code |
+| `pattern` | JS regex matched per line (`ignore_case`, `new_only` = only output appearing after the call) |
+| `idle_ms` | screen unchanged for that long (can be combined with `pattern`) |
 
-### `send_keys`
-Sends a command or key sequence to a pane and captures the result.
+Plus `timeout_ms` (default 30000) and `capture_lines` (screen tail, default 40). Returns `status: matched | idle | timeout | completed`.
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `target` | string | — | Pane target: `session:window.pane` |
-| `keys` | string | — | Command or tmux key notation (`C-c`, `Escape`, `Up`, etc.) |
-| `enter` | boolean | `true` | Press Enter after the keys |
-| `capture_lines` | number | `50` | Lines to capture after sending |
-| `wait_ms` | number | `400` | Milliseconds to wait before capturing |
+**`send_keys`** — for interactive programs (ssh, REPLs, prompts, TUIs).
 
-Returns: confirmation + pane output after the command ran.
-
-### `new_session`
-Creates a new detached tmux session.
-
-| Parameter | Type | Description |
+| Parameter | Default | Description |
 |---|---|---|
-| `name` | string | Session name. Omit to let tmux auto-assign one. |
-| `cwd` | string | Working directory for the session. |
-| `command` | string | Shell command to run immediately in the first window. |
+| `keys` | — | **string** = typed literally; **array** = tmux key names: `["C-c"]`, `["Up","Enter"]`, `["Escape",":wq","Enter"]` |
+| `literal` | string → `true`, array → `false` | override |
+| `enter` | string → `true`, array → `false` | press Enter afterwards |
+| `wait_pattern` | — | regex to wait for in output that appears **after** sending (snapshot taken before sending, so no race) |
+| `wait_idle_ms` | — | wait for the screen to go quiet |
+| `wait_ms` | `400` | fixed sleep when neither of the above is given (max 60000) |
+| `timeout_ms` | `30000` | bound for the waits |
+| `capture_lines` | `50` | screen tail to return |
 
-### `new_window`
-Creates a new window inside an existing session.
+Example — answer a password prompt:
 
-| Parameter | Type | Description |
-|---|---|---|
-| `session` | string | Session to create the window in. |
-| `name` | string | Window name. |
-| `cwd` | string | Working directory for the new window. |
-| `command` | string | Shell command to run immediately. |
+```
+send_keys  {target:"w:0.0", keys:"ssh me@host", wait_pattern:"[Pp]assword:"}
+send_keys  {target:"w:0.0", keys:"<password>", wait_pattern:"\\$ $"}
+run_command {target:"w:0.0", command:"uname -a", shell:"posix"}
+```
 
-### `split_pane`
-Splits a pane into two.
+### Creating / destroying
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `target` | string | — | Pane or window to split: `session:window.pane` |
-| `direction` | `horizontal` \| `vertical` | `horizontal` | `horizontal` = left/right split, `vertical` = top/bottom |
-| `cwd` | string | — | Working directory for the new pane. |
-| `command` | string | — | Shell command to run in the new pane. |
-| `size` | number | — | Size of the new pane as a percentage (1–99). |
+| Tool | Notes |
+|---|---|
+| `new_session(name?, cwd?, command?, wait_ready?)` | returns pane target; `wait_ready` (default on when no `command`) waits for the prompt |
+| `new_window(session, name?, cwd?, command?, wait_ready?)` | same |
+| `split_pane(target, direction?, cwd?, command?, size?, wait_ready?)` | returns the new pane's target |
+| `kill_session` / `kill_window` / `kill_pane` | destructive; the agent confirms unless you asked for it or it created the object itself |
+| `rename_session` / `rename_window` | |
+| `get_config` | binary, version, routing config |
 
-### `kill_session`
-Kills a session and all its windows and panes. **Destructive — cannot be undone.**
-
-| Parameter | Type | Description |
-|---|---|---|
-| `session` | string | Session name to kill. |
-
-### `kill_window`
-Kills a window and all its panes. **Destructive.**
-
-| Parameter | Type | Description |
-|---|---|---|
-| `target` | string | Window target: `session:window` |
-
-### `kill_pane`
-Kills a single pane and its running process. **Destructive.**
-
-| Parameter | Type | Description |
-|---|---|---|
-| `target` | string | Pane target: `session:window.pane` |
-
-### `rename_session`
-
-| Parameter | Type | Description |
-|---|---|---|
-| `session` | string | Current session name. |
-| `new_name` | string | New name. |
-
-### `rename_window`
-
-| Parameter | Type | Description |
-|---|---|---|
-| `target` | string | Window target: `session:window` |
-| `new_name` | string | New name. |
+Note for psmux: a new session runs `$SHELL` if it is set (Git Bash sets it), otherwise pwsh. Pass `command: "pwsh"` (or `cmd.exe`, `bash`) to be explicit.
 
 ## Target format
 
-All tools use tmux's standard `session:window.pane` notation:
-
 ```
-work           →  session named "work"
-work:0         →  window 0 of session "work"
-work:0.0       →  pane 0, window 0, session "work"
-work:editor.1  →  pane 1 of window named "editor" in session "work"
+work           →  active pane of session "work"
+work:0         →  active pane of window 0
+work:0.0       →  pane 0 of window 0
+work:editor.1  →  pane 1 of window "editor"
 ```
 
-Use `list_sessions` → `list_windows` → `list_panes` to discover the right target before calling `capture_pane` or `send_keys`.
+## Install (Windows, local build)
 
-## Install
-
-```bash
-npm install -g @fr1sk/tmux-mcp
+```powershell
+cd D:\OpenServer\domains\tmux-mcp
+npm install          # also builds via "prepare"
+npm test             # end-to-end smoke test against your psmux
 ```
 
-## Configure
+### Claude Code
 
-### OpenCode (`~/.config/opencode/opencode.json`)
-
-```json
-{
-  "mcp": {
-    "tmux": {
-      "type": "local",
-      "command": ["tmux-mcp"]
-    }
-  }
-}
+```powershell
+claude mcp add tmux -- node D:\OpenServer\domains\tmux-mcp\dist\index.js
 ```
 
-### Claude Code (`~/.claude/settings.json`)
+or in `.mcp.json` / `~/.claude.json`:
 
 ```json
 {
   "mcpServers": {
     "tmux": {
-      "command": "tmux-mcp"
+      "command": "node",
+      "args": ["D:\\OpenServer\\domains\\tmux-mcp\\dist\\index.js"]
     }
   }
 }
 ```
 
-### Cursor / Windsurf (`mcp.json`)
+### Claude Desktop / Cursor / others
 
-```json
-{
-  "mcpServers": {
-    "tmux": {
-      "command": "tmux-mcp"
-    }
-  }
-}
-```
-
-## Usage examples
-
-```
-What tmux sessions do I have running?
-```
-```
-Show me the output of my dev server — it's in the work session
-```
-```
-My tests are failing, check what's in work:1.0
-```
-```
-Run git status in my work session and show me the output
-```
-```
-Send Ctrl-C to work:0.0, the process is stuck
-```
-```
-Tail the last 300 lines from the logs pane in my api session
-```
-```
-Create a new session called 'dev' in ~/Projects/myapp and run npm run dev
-```
-```
-Split work:0.0 vertically and run npm test in the new pane
-```
-```
-Rename session 'new' to 'api'
-```
-```
-Kill the old session named 'temp'
-```
+Same `command` + `args` in the client's MCP config.
 
 ## Environment variables
 
-Set these in your MCP client config under `environment` to control agent behavior.
-
 | Variable | Default | Description |
 |---|---|---|
-| `TMUX_MCP_DEFAULT_SESSION` | — | Session name the agent routes commands to when `alwaysUseTmux` is on |
-| `TMUX_MCP_ALWAYS_USE` | `false` | Set to `"true"` to route all shell commands through tmux instead of direct Bash |
-
-When both are set, the `get_config` tool returns an `instructions` field the agent uses to automatically route every shell command through `send_keys` in the configured session.
-
-Example (OpenCode):
-
-```json
-{
-  "mcp": {
-    "tmux": {
-      "type": "local",
-      "command": ["tmux-mcp"],
-      "environment": {
-        "TMUX_MCP_ALWAYS_USE": "true",
-        "TMUX_MCP_DEFAULT_SESSION": "dev"
-      }
-    }
-  }
-}
-```
+| `TMUX_MCP_BIN` | `tmux`, then `psmux` | tmux binary name or full path |
+| `TMUX_MCP_DEFAULT_SESSION` | — | session the agent routes commands to when `TMUX_MCP_ALWAYS_USE` is on |
+| `TMUX_MCP_ALWAYS_USE` | `false` | `"true"` = route all shell commands through `run_command` instead of direct Bash |
 
 ## Security
 
 This server provides **unrestricted local shell access** through tmux:
 
-- **`capture_pane`** — returns raw terminal output, which may include environment variables, API keys, tokens, database passwords, and SSH private keys if they were printed to the terminal.
-- **`send_keys`** — executes arbitrary shell commands in the target pane. Any command the AI sends runs in your shell with your permissions.
-- **`command` parameter** on `new_session`, `new_window`, and `split_pane` — passed directly to tmux, which runs it via `$SHELL -c`. No validation or sandboxing.
+- `capture_pane`, `run_command`, `wait_for` return terminal output, which may contain tokens, keys and passwords if they were printed.
+- `run_command` / `send_keys` execute arbitrary input in your shell with your permissions.
+- The `command` parameter of `new_session` / `new_window` / `split_pane` is passed to tmux unvalidated.
 
-**Only use this server in trusted local development environments. Never expose it to network-accessible MCP hosts or untrusted AI assistants.**
+Only use it in trusted local environments.
 
 ## Requirements
 
 - Node.js 18+
-- tmux on `$PATH`
+- tmux or psmux on `PATH` (or `TMUX_MCP_BIN`)

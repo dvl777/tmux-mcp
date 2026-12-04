@@ -1,7 +1,7 @@
 {
-  "name": "@fr1sk/tmux-mcp",
-  "version": "0.4.1",
-  "description": "MCP server for tmux — list sessions/windows/panes, capture output, send keys",
+  "name": "tmux-mcp-psmux",
+  "version": "0.5.0",
+  "description": "MCP server for tmux/psmux — run commands with exit codes, wait for output, capture panes, send keys",
   "author": "fr1sk",
   "repository": {
     "type": "git",
@@ -24,7 +24,8 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "test": "node test/smoke.mjs"
   },
   "keywords": [
     "mcp",
