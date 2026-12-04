@@ -10,6 +10,7 @@ import { dirname, join, resolve } from "path";
 const here = dirname(fileURLToPath(import.meta.url));
 const serverFile = process.argv[2] ? resolve(process.argv[2]) : join(here, "..", "dist", "index.js");
 const S = "mcp-smoke";
+const S2 = "mcp-smoke2";
 const isWin = process.platform === "win32";
 
 const client = new Client({ name: "smoke", version: "0" });
@@ -37,6 +38,16 @@ try {
   let out = await call("new_session", isWin ? { name: S, command: "pwsh", wait_ready: true } : { name: S });
   check("new_session waits for shell", /ready/.test(out), out);
   const P = `${S}:0.0`;
+
+  // psmux numbers panes per session: the first pane of every session is %1.
+  // A command busy in one session must not block the same pane of another.
+  await call("kill_session", { session: S2 }).catch(() => {});
+  await call("new_session", isWin ? { name: S2, command: "pwsh", wait_ready: true } : { name: S2 });
+  out = await call("run_command", { target: `${S2}:0.0`, command: isWin ? "Start-Sleep 20" : "sleep 20", timeout_ms: 800 });
+  check("other session: long command running", field(out, "status") === "running", out);
+  out = await call("run_command", { target: P, command: "echo other" });
+  check("busy state is per pane across sessions", field(out, "status") === "completed" && outputOf(out).trim() === "other", out);
+  await call("kill_session", { session: S2 });
 
   if (isWin) {
     out = await call("run_command", { target: P, command: '1..300 | % { "line $_" }' });
@@ -211,10 +222,21 @@ try {
   out = await call("run_command", { target: `${S}:b`, command: "echo after" });
   check("bash: usable after interrupt", outputOf(out).trim() === "after", out);
 
+  // output without a final newline: the END marker is glued to it
+  out = await call("run_command", { target: `${S}:b`, command: "printf 'a\\nhi'", timeout_ms: 5000 });
+  check("bash: output without final newline", field(out, "status") === "completed" && outputOf(out) === "a\nhi", out);
+
   // half-typed input in bash
   await call("send_keys", { target: `${S}:b`, text: "echo part1", enter: false });
   out = await call("run_command", { target: `${S}:b`, command: "echo clean" });
   check("bash: half-typed input cleared", outputOf(out).trim() === "clean" && /cleared half-typed input/.test(out), out);
+
+  // nested bash (as after `su -` behind ssh): __mcp is unknown there ->
+  // "command not found" is recognised, the helper defined again, the command retyped
+  await call("send_keys", { target: `${S}:b`, text: "bash --norc", wait_idle_ms: 1000, timeout_ms: 10000 });
+  out = await call("run_command", { target: `${S}:b`, command: "echo inner", timeout_ms: 10000 });
+  check("bash: helper re-defined after command not found", field(out, "status") === "completed" && outputOf(out).trim() === "inner" && /did not know the __mcp helper/.test(out), out);
+  await call("send_keys", { target: `${S}:b`, text: "exit", wait_idle_ms: 800 });
 
   // an alias shadowing the helper makes the shell reject every attempt -> failed_to_start, pane released
   out = await call("run_command", { target: `${S}:b`, command: "alias __mcp='echo broken #'" });
@@ -227,6 +249,7 @@ try {
   out = await call("list_panes", { target: S });
   check("list_panes has targets", out.includes(`"target": "${S}:0.0"`), out);
 } finally {
+  await call("kill_session", { session: S2 }).catch(() => {});
   console.log(await call("kill_session", { session: S }));
   await client.close();
 }

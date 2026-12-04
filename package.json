@@ -1,6 +1,6 @@
 {
   "name": "tmux-mcp-psmux",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "MCP server for tmux/psmux — run commands with exit codes, wait for output, capture panes, send keys",
   "author": "fr1sk",
   "repository": {

@@ -64,8 +64,14 @@ export interface PaneInfo {
   command: string; // foreground process, e.g. pwsh, cmd, bash, node, PING
   inMode: boolean; // copy mode etc.
   alternateOn: boolean; // full-screen app (vim, less, htop)
-  paneId: string; // '%3', stable for the pane's lifetime
+  paneId: string; // '%3'; unique per server in tmux, but only per session in psmux
   panePid: string; // pid of the pane's first process (changes if respawned)
+  /**
+   * Key for per-pane state: session_id + pane_id ('$17%1'). psmux numbers
+   * panes per session, so the first pane of every session is the same '%1';
+   * session_id is unique and, unlike the name, survives a rename.
+   */
+  paneKey: string;
 }
 
 const INFO_FORMAT = [
@@ -81,6 +87,7 @@ const INFO_FORMAT = [
   "#{alternate_on}",
   "#{pane_id}",
   "#{pane_pid}",
+  "#{session_id}",
 ].join("\t");
 
 export async function paneInfo(target: string): Promise<PaneInfo> {
@@ -103,6 +110,7 @@ export async function paneInfo(target: string): Promise<PaneInfo> {
     alternateOn: f[9] === "1",
     paneId: f[10] ?? "",
     panePid: f[11] ?? "",
+    paneKey: `${f[12] ?? ""}${f[10] ?? ""}`,
   };
 }
 

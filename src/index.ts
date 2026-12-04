@@ -17,6 +17,7 @@ import {
   tmuxVersion,
   unwrapLines,
   validateTarget,
+  type PaneInfo,
 } from "./tmux.js";
 import {
   clearLineKeys,
@@ -231,9 +232,11 @@ type CommandStatus = "completed" | "interrupted" | "running" | "not_started" | "
 
 interface CommandRecord {
   target: string;
-  paneId: string;
+  paneKey: string;
   command: string;
   shell: ShellKind;
+  /** Pane's foreground process when typed: the shell itself, or e.g. ssh with shell given explicitly. */
+  foreground: string;
   startedAt: number;
   /** Last screen line before our input, to report half-typed text we cleared. */
   lineBefore: string;
@@ -250,25 +253,66 @@ interface CommandRecord {
   queued: boolean;
 }
 const commands = new Map<string, CommandRecord>();
-/** paneId -> prompts seen in front of commands that really ran (custom prompts). */
+/** paneKey -> prompts seen in front of commands that really ran (custom prompts). */
 const knownPrompts = new Map<string, string[]>();
 
-function learnPrompt(paneId: string, prompt: string) {
+function learnPrompt(paneKey: string, prompt: string) {
   if (!prompt) return;
-  const list = knownPrompts.get(paneId) ?? [];
+  const list = knownPrompts.get(paneKey) ?? [];
   if (!list.includes(prompt)) list.push(prompt);
-  knownPrompts.set(paneId, list.slice(-10));
+  knownPrompts.set(paneKey, list.slice(-10));
 }
 
 /** Line starts with a prompt this pane's shell has shown, or with a default prompt shape. */
-function isShellPromptLine(line: string, paneId: string, kind: ShellKind): boolean {
+function isShellPromptLine(line: string, paneKey: string, kind: ShellKind): boolean {
   const l = line.trimEnd();
-  return (knownPrompts.get(paneId) ?? []).some((p) => l.startsWith(p)) || looksLikeShellPrompt(l, kind);
+  return (knownPrompts.get(paneKey) ?? []).some((p) => l.startsWith(p)) || looksLikeShellPrompt(l, kind);
 }
-/** paneId -> id of the run_command that has not finished there yet. */
+/** paneKey -> id of the run_command that has not finished there yet. */
 const busyPanes = new Map<string, string>();
-/** `${paneId}|${panePid}|${shell}` for shells that already have __mcp defined. */
+/** helperKeyOf() of shells that already have __mcp defined. */
 const helpersDefined = new Set<string>();
+
+/**
+ * Identifies the shell process that holds the helper, as far as tmux can see
+ * it: a restarted pane changes pane_pid, a nested local shell changes the
+ * foreground command. A shell behind ssh is invisible (ssh stays in front
+ * through `su -`, `bash`, `exit`), see forgetHelpers() and helperMissing().
+ */
+function helperKeyOf(info: PaneInfo, kind: ShellKind): string {
+  return `${info.paneKey}|${info.panePid}|${info.command}|${kind}`;
+}
+
+/** Drop the "helper defined" marks of a pane. */
+function forgetHelpers(paneKey: string) {
+  for (const k of helpersDefined) if (k.startsWith(`${paneKey}|`)) helpersDefined.delete(k);
+}
+
+/**
+ * The shell is in front, so a quiet screen means it is waiting at its prompt.
+ * Either the foreground process is a shell, or it is the same non-shell
+ * process the command was typed through (ssh to a host, shell given
+ * explicitly) and the last line looks like a shell prompt.
+ */
+function shellInFront(info: PaneInfo, lines: string[], rec: CommandRecord): boolean {
+  if (detectShell(info.command)) return true;
+  return info.command === rec.foreground && !!lines.length && isShellPromptLine(lines[lines.length - 1], rec.paneKey, rec.shell);
+}
+
+/**
+ * After the last echo of our line, the shell said it does not know __mcp:
+ * bash "bash: __mcp: command not found", dash "sh: 1: __mcp: not found",
+ * zsh "zsh: command not found: __mcp", pwsh "The term '__mcp' is not
+ * recognized" (Russian: Термин "__mcp" не распознается). Matched by shape,
+ * not wording, since messages are localized; our own echoed line
+ * ("__mcp <id> '…'") has none of these shapes.
+ */
+const HELPER_MISSING_RE = /(^|\s)__mcp: |: __mcp$|["'«“‘]__mcp["'»”’]/;
+function helperMissing(lines: string[], id: string, rec: CommandRecord): boolean {
+  if (!rec.helperKey) return false;
+  const ei = echoIndex(lines, id, rec.shell);
+  return ei >= 0 && lines.slice(ei + 1).some((l) => HELPER_MISSING_RE.test(l));
+}
 
 /** How long the screen must stay unchanged before a returned prompt counts. */
 const SETTLE_MS = 1000;
@@ -280,7 +324,7 @@ function remember(id: string, rec: CommandRecord) {
 
 function release(id: string) {
   const rec = commands.get(id);
-  if (rec && busyPanes.get(rec.paneId) === id) busyPanes.delete(rec.paneId);
+  if (rec && busyPanes.get(rec.paneKey) === id) busyPanes.delete(rec.paneKey);
 }
 
 /**
@@ -382,7 +426,7 @@ async function pollCommand(o: PollOpts): Promise<string> {
       lastSig = sig;
       lastChange = now;
     }
-    const settled = rec && now - lastChange >= SETTLE_MS && detectShell(info.command);
+    const settled = rec && now - lastChange >= SETTLE_MS && shellInFront(info, lines, rec);
     if (settled && scan.state === "running" && backAtPrompt(lines, o.id, rec)) {
       status = "interrupted";
       notes.push("the prompt came back without an end marker (Ctrl+C, or the shell aborted the line); exit code unknown.");
@@ -395,13 +439,19 @@ async function pollCommand(o: PollOpts): Promise<string> {
     // input (Read-Host, a y/n question) took it as its answer. The helper
     // never ran, so nothing executed. Not for queued commands: bash echoes
     // type-ahead while the previous command is still printing.
-    if (settled && scan.state === "not_started" && consumedWithoutStart(lines, o.id, rec)) {
+    // "__mcp: command not found" settles it without a recognisable prompt:
+    // behind ssh a new shell (`su -`, `bash`) cannot be seen from here, and
+    // its prompt may be a custom one.
+    const consumed = !!rec && scan.state === "not_started" && consumedWithoutStart(lines, o.id, rec);
+    const missing = consumed && helperMissing(lines, o.id, rec!);
+    if (rec && consumed && (settled || (missing && now - lastChange >= SETTLE_MS))) {
       const echoPrompt = promptOf(lines, o.id, rec.shell);
-      const takenByProgram = !!echoPrompt && !isShellPromptLine(echoPrompt, rec.paneId, rec.shell);
+      const takenByProgram = !missing && !!echoPrompt && !isShellPromptLine(echoPrompt, rec.paneKey, rec.shell);
       const last = lines[lines.length - 1];
       // Retype once, but only at a real shell prompt: otherwise the next
       // question of the same program would get our line as well.
-      if (!rec.retried && isShellPromptLine(last, rec.paneId, rec.shell)) {
+      if (!rec.retried && (missing || isShellPromptLine(last, rec.paneKey, rec.shell))) {
+        if (missing) notes.push("the shell did not know the __mcp helper (a new shell, e.g. after su or ssh); defined it again and retyped the command.");
         if (takenByProgram) {
           notes.push(`the first attempt was consumed as input by a program waiting at ${JSON.stringify(echoPrompt)}; it received the command line as its answer. Typed again at the shell prompt.`);
         }
@@ -413,8 +463,12 @@ async function pollCommand(o: PollOpts): Promise<string> {
         continue;
       }
       status = "failed_to_start";
+      // Whatever went wrong, the next command defines the helper again.
+      if (rec.helperKey) helpersDefined.delete(rec.helperKey);
       notes.push(
-        takenByProgram
+        missing
+          ? `the shell still does not know the __mcp helper after defining it again; nothing ran. The shell is probably not '${rec.shell}' (pass shell= to match it), or the definition line was garbled. See the screen tail.`
+          : takenByProgram
           ? `the command line was consumed as input by a program waiting at ${JSON.stringify(echoPrompt)}, and the pane is not back at a shell prompt; nothing ran. See the screen tail.`
           : "the shell went back to its prompt without running the command, twice; the screen tail below shows why."
       );
@@ -429,7 +483,7 @@ async function pollCommand(o: PollOpts): Promise<string> {
 
   if (status !== "running" && status !== "not_started") release(o.id);
   // The shell ran our line here, so what stood before it is a real prompt.
-  if (rec && scan.state === "done") learnPrompt(rec.paneId, promptOf(lines, o.id, rec.shell));
+  if (rec && scan.state === "done") learnPrompt(rec.paneKey, promptOf(lines, o.id, rec.shell));
 
   let out = scan.output;
   if (status === "failed_to_start") out = lines.slice(-15);
@@ -501,15 +555,21 @@ server.registerTool(
       let info = await paneInfo(target);
       if (info.inMode) throw new Error(`pane ${info.target} is in copy mode — press q / Escape via send_keys first`);
 
-      const busyId = busyPanes.get(info.paneId);
+      const busyId = busyPanes.get(info.paneKey);
       if (busyId && !queue) {
         const prev = commands.get(busyId);
         const lines = await captureLines(info.target, "all");
         const s = scanCommand(lines, busyId);
+        const atPrompt = !!prev && !!lines.length && isShellPromptLine(lines[lines.length - 1], prev.paneKey, prev.shell);
         const consumed =
           !!prev && s.state === "not_started" && consumedWithoutStart(lines, busyId, prev) &&
-          isShellPromptLine(lines[lines.length - 1], prev.paneId, prev.shell);
-        if (s.state === "done" || !prev || prev.cancelled || consumed || (detectShell(info.command) && backAtPrompt(lines, busyId, prev))) {
+          (atPrompt || helperMissing(lines, busyId, prev));
+        // Never started, and its echo is gone (`clear`; psmux wipes the
+        // scrollback too) while the shell waits at a prompt: nothing is pending.
+        const vanished =
+          !!prev && !prev.queued && s.state === "not_started" && echoIndex(lines, busyId, prev.shell) < 0 &&
+          atPrompt && shellInFront(info, lines, prev);
+        if (s.state === "done" || !prev || prev.cancelled || consumed || vanished || (shellInFront(info, lines, prev) && backAtPrompt(lines, busyId, prev))) {
           release(busyId);
         } else {
           const secs = Math.round((Date.now() - prev.startedAt) / 1000);
@@ -537,13 +597,13 @@ server.registerTool(
       }
 
       const screen = await captureLines(info.target, "visible");
-      const queued = !!busyPanes.get(info.paneId);
+      const queued = !!busyPanes.get(info.paneKey);
       // The foreground process is the shell, but the shell itself may be
       // running something that waits for input (Read-Host, a y/n question
       // asked by a script). Typing there would hand our line to it as the
       // answer. Refuse when the cursor line looks like such a question.
       const cursorLine = screen[info.cursorY] ?? "";
-      if (!force && !queued && cursorLine.trim() && !isShellPromptLine(cursorLine, info.paneId, kind) && looksLikeInputRequest(cursorLine)) {
+      if (!force && !queued && cursorLine.trim() && !isShellPromptLine(cursorLine, info.paneKey, kind) && looksLikeInputRequest(cursorLine)) {
         throw new Error(
           `pane ${info.target} is not at a shell prompt: the cursor line is ${JSON.stringify(cursorLine.trimEnd())}, so a program seems to be waiting for input. ` +
             `Answer it with send_keys {text: ...}, cancel it with send_keys keys=['C-c'], or pass force=true if this really is your shell's prompt. ` +
@@ -551,12 +611,13 @@ server.registerTool(
         );
       }
       const id = randomBytes(4).toString("hex");
-      const helperKey = helperDefinition(kind) ? `${info.paneId}|${info.panePid}|${kind}` : null;
+      const helperKey = helperDefinition(kind) ? helperKeyOf(info, kind) : null;
       remember(id, {
         target: info.target,
-        paneId: info.paneId,
+        paneKey: info.paneKey,
         command,
         shell: kind,
+        foreground: info.command,
         startedAt: Date.now(),
         lineBefore: screen.length ? screen[screen.length - 1] : "",
         helperKey,
@@ -566,7 +627,7 @@ server.registerTool(
         cancelled: false,
         queued,
       });
-      busyPanes.set(info.paneId, id);
+      busyPanes.set(info.paneKey, id);
       await typeCommand(info.target, kind, id, command, helperKey, !queued);
       return pollCommand({ target: info.target, id, timeoutMs: timeout_ms, maxLines: max_lines, unwrap });
     })
@@ -580,7 +641,7 @@ server.registerTool(
     inputSchema: {
       target: z.string().describe(targetDesc),
       command_id: z.string().optional().describe("Id returned by run_command"),
-      pattern: z.string().optional().describe("JavaScript regular expression, matched against each line"),
+      pattern: z.string().optional().describe("JavaScript regular expression, matched against each line separately (no '\\n' in a line: use '$' for end of line)"),
       ignore_case: z.boolean().optional().describe("Case-insensitive pattern (default: false)"),
       new_only: z
         .boolean()
@@ -646,7 +707,10 @@ server.registerTool(
         .optional()
         .describe("Press Enter at the end. Default: true when only `text` is given (answering a prompt needs nothing more); false as soon as `keys` is given"),
       wait_ms: z.number().int().min(0).max(60000).optional().describe("Fixed wait before capturing when no wait_pattern / wait_idle_ms is given (default: 400)"),
-      wait_pattern: z.string().optional().describe("JS regex to wait for in new output, e.g. '[Pp]assword:' or '\\$ $'"),
+      wait_pattern: z
+        .string()
+        .optional()
+        .describe("JS regex to wait for in new output, matched against each line separately (lines carry no '\\n': use '$' for end of line), e.g. '[Pp]assword:' or '^===END\\s*$'"),
       wait_idle_ms: z.number().int().min(100).max(600000).optional().describe("Return once the screen has been quiet this long"),
       timeout_ms: z.number().int().min(0).max(600000).optional().describe("Upper bound for wait_pattern / wait_idle_ms (default: 30000)"),
       capture_lines: z.number().int().min(0).max(5000).optional().describe("Screen tail lines to return (default: 30)"),
@@ -684,10 +748,15 @@ server.registerTool(
       // queued): it will not run now, so stop treating the pane as busy.
       // A started one is left alone: its END marker or the returning prompt
       // reports it as interrupted.
+      const info = await paneInfo(target);
+      // Input typed through ssh (or another non-shell in front) may have
+      // started or left a shell there (`su -`, `bash`, `exit`) without any
+      // change tmux could see, so the next run_command defines __mcp again.
+      if (!detectShell(info.command)) forgetHelpers(info.paneKey);
+
       let cancelNote = "";
       if (keyList.some((k) => /^(C-c|\^c)$/i.test(k))) {
-        const info = await paneInfo(target);
-        const busyId = busyPanes.get(info.paneId);
+        const busyId = busyPanes.get(info.paneKey);
         const rec = busyId ? commands.get(busyId) : undefined;
         if (busyId && rec && scanCommand(await captureLines(info.target, "all"), busyId).state === "not_started") {
           rec.cancelled = true;
@@ -730,7 +799,7 @@ async function finishCreate(paneTarget: string, waitReadyFlag: boolean | undefin
   const info = await paneInfo(paneTarget);
   const kind = detectShell(info.command);
   if (kind === "pwsh") {
-    const key = `${info.paneId}|${info.panePid}|${kind}`;
+    const key = helperKeyOf(info, kind);
     if (!helpersDefined.has(key)) {
       await sendLiteral(info.target, helperDefinition(kind)!);
       await sendKeyNames(info.target, ["Enter"]);

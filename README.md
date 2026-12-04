@@ -131,7 +131,7 @@ Plus `timeout_ms` (default 30000) and `capture_lines` (screen tail, default 40).
 | `text` | — | typed literally: `"Enter"` or `"C-c"` here are just characters |
 | `keys` | — | tmux key names **only**, pressed after the text: `["C-c"]`, `["Up","Enter"]`, `["Escape"]`, `["C-d"]`, `["y"]` (a single string is one key name). Anything else, such as `"hello"`, is rejected with a hint to use `text`, because tmux would type it without Enter and the program would wait silently |
 | `enter` | `true` if only `text`, `false` if `keys` | press Enter at the end |
-| `wait_pattern` | — | regex to wait for in output that appears **after** sending (snapshot taken before sending, so no race) |
+| `wait_pattern` | — | regex to wait for in output that appears **after** sending (snapshot taken before sending, so no race). Matched against each line separately, without `\n`: use `$` for end of line |
 | `wait_idle_ms` | — | wait for the screen to go quiet |
 | `wait_ms` | `400` | fixed sleep when neither of the above is given (max 60000) |
 | `timeout_ms` | `30000` | bound for the waits |

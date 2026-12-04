@@ -173,20 +173,31 @@ export interface CommandScan {
   startLost: boolean;
 }
 
-/** Find a command's output between its markers in captured lines. */
+/**
+ * Find a command's output between its markers in captured lines.
+ *
+ * The END marker is matched at the end of a line, not only as a line of its
+ * own: output without a final newline (`printf hi`, `echo -n`, a file without
+ * one) leaves the marker glued to it ("hi__MCP_END_…_0"); that text is the
+ * last output line. The literal marker never occurs in an echoed command line
+ * (see the header), so this cannot match our own input.
+ */
 export function scanCommand(lines: string[], id: string): CommandScan {
   const beg = `__MCP_BEG_${id}`;
-  const endRe = new RegExp(`^__MCP_END_${id}_(-?\\d+)(_i)?$`);
+  const endRe = new RegExp(`__MCP_END_${id}_(-?\\d+)(_i)?$`);
   let begIdx = -1;
   let endIdx = -1;
+  let endTail = "";
   let exitCode: number | null = null;
   let interrupted = false;
   for (let i = lines.length - 1; i >= 0; i--) {
     const l = lines[i].trim();
     if (endIdx < 0) {
-      const m = endRe.exec(l);
+      const raw = lines[i].trimEnd();
+      const m = endRe.exec(raw);
       if (m) {
         endIdx = i;
+        endTail = raw.slice(0, m.index);
         exitCode = Number(m[1]);
         interrupted = !!m[2];
         continue;
@@ -198,7 +209,9 @@ export function scanCommand(lines: string[], id: string): CommandScan {
     }
   }
   if (endIdx >= 0) {
-    return { state: "done", exitCode, interrupted, output: lines.slice(begIdx + 1, endIdx), startLost: begIdx < 0 };
+    const output = lines.slice(begIdx + 1, endIdx);
+    if (endTail.trim()) output.push(endTail);
+    return { state: "done", exitCode, interrupted, output, startLost: begIdx < 0 };
   }
   if (begIdx >= 0) {
     return { state: "running", exitCode: null, interrupted: false, output: lines.slice(begIdx + 1), startLost: false };
