@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.3
+
+- fix: `run_command` typed into a program waiting for input (e.g. `Read-Host` started via `send_keys`): the program got the command line as its answer, the command never ran, and the pane stayed `not_started`. Now:
+  - before typing: if the cursor line looks like a question (`Question:`, `Password:`, `[y/N]`) rather than a shell prompt, the call is refused; `force: true` overrides. Shell prompts are recognised by default shapes and by prompts learned per pane from commands that ran
+  - after typing: a line that was echoed and followed by more output without a start marker counts as consumed. It is retyped once if the pane is back at a shell prompt (the result notes if a program received it); otherwise the result is `failed_to_start` with the screen tail, and the pane is released
+  - the busy check releases a pane whose pending command was consumed this way
+- fix: after a retry, the verdict waits for the new echo; before, a retry in a fresh nested pwsh (still compiling the helper) could be misreported as `failed_to_start`
+- fix: a helper definition that landed in pwsh's continuation prompt (`>>`) in a freshly created pane is reverted and redefined later
+
 ## 0.6.2
 
 - fix: half-typed input left in the prompt (e.g. `send_keys` with `enter: false`) was glued in front of the command, the line failed to parse, and the pane stayed `not_started` and busy for good, even after Ctrl+C. Now:

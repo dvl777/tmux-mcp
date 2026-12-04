@@ -24,6 +24,8 @@ import {
   commandStart,
   detectShell,
   helperDefinition,
+  looksLikeInputRequest,
+  looksLikeShellPrompt,
   scanCommand,
   SHELL_KINDS,
   type ShellKind,
@@ -238,10 +240,29 @@ interface CommandRecord {
   /** Key in helpersDefined if this command relies on the __mcp helper. */
   helperKey: string | null;
   retried: boolean;
+  /** Echoes of our line on screen when it was retyped; a verdict waits for a newer one. */
+  echoesAtRetry: number;
   /** Ctrl+C was sent before the command ever started. */
   cancelled: boolean;
+  /** Typed behind an unfinished command (queue=true). */
+  queued: boolean;
 }
 const commands = new Map<string, CommandRecord>();
+/** paneId -> prompts seen in front of commands that really ran (custom prompts). */
+const knownPrompts = new Map<string, string[]>();
+
+function learnPrompt(paneId: string, prompt: string) {
+  if (!prompt) return;
+  const list = knownPrompts.get(paneId) ?? [];
+  if (!list.includes(prompt)) list.push(prompt);
+  knownPrompts.set(paneId, list.slice(-10));
+}
+
+/** Line starts with a prompt this pane's shell has shown, or with a default prompt shape. */
+function isShellPromptLine(line: string, paneId: string, kind: ShellKind): boolean {
+  const l = line.trimEnd();
+  return (knownPrompts.get(paneId) ?? []).some((p) => l.startsWith(p)) || looksLikeShellPrompt(l, kind);
+}
 /** paneId -> id of the run_command that has not finished there yet. */
 const busyPanes = new Map<string, string>();
 /** `${paneId}|${panePid}|${shell}` for shells that already have __mcp defined. */
@@ -268,12 +289,29 @@ function release(id: string) {
  * type-ahead without one while the previous command still runs).
  */
 function promptOf(lines: string[], id: string, kind: ShellKind): string {
+  const i = echoIndex(lines, id, kind);
+  return i < 0 ? "" : lines[i].slice(0, lines[i].indexOf(commandStart(kind, id))).trimEnd();
+}
+
+/**
+ * Our line was echoed, something came after it, and no start marker was
+ * printed: the line was consumed without running. After a retry only a newer
+ * echo counts (the retyped line may still be queued while pwsh compiles the
+ * helper), so the old attempt is not judged twice.
+ */
+function consumedWithoutStart(lines: string[], id: string, rec: CommandRecord): boolean {
+  if (rec.queued) return false;
+  const start = commandStart(rec.shell, id);
+  if (lines.filter((l) => l.includes(start)).length <= rec.echoesAtRetry) return false;
+  const ei = echoIndex(lines, id, rec.shell);
+  return ei >= 0 && ei < lines.length - 1;
+}
+
+/** Index of the last line that echoes our command line, or -1. */
+function echoIndex(lines: string[], id: string, kind: ShellKind): number {
   const start = commandStart(kind, id);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const at = lines[i].indexOf(start);
-    if (at >= 0) return lines[i].slice(0, at).trimEnd();
-  }
-  return "";
+  for (let i = lines.length - 1; i >= 0; i--) if (lines[i].includes(start)) return i;
+  return -1;
 }
 
 /** The shell is back at the prompt our command was typed at. */
@@ -342,25 +380,42 @@ async function pollCommand(o: PollOpts): Promise<string> {
       lastSig = sig;
       lastChange = now;
     }
-    if (rec && now - lastChange >= SETTLE_MS && detectShell(info.command) && backAtPrompt(lines, o.id, rec)) {
-      if (scan.state === "running") {
-        status = "interrupted";
-        notes.push("the prompt came back without an end marker (Ctrl+C, or the shell aborted the line); exit code unknown.");
-        break;
-      }
-      // No start marker and the shell is back at its prompt: the command line
-      // was rejected before anything ran (helper missing after a shell
-      // restart or in a nested shell, a parse error...). Nothing has
-      // executed, so typing it once more is safe.
-      if (!rec.retried) {
+    const settled = rec && now - lastChange >= SETTLE_MS && detectShell(info.command);
+    if (settled && scan.state === "running" && backAtPrompt(lines, o.id, rec)) {
+      status = "interrupted";
+      notes.push("the prompt came back without an end marker (Ctrl+C, or the shell aborted the line); exit code unknown.");
+      break;
+    }
+    // No start marker, yet our line was echoed and something came after it,
+    // and the screen is quiet with the shell in front: the line was consumed
+    // without running. Either the shell rejected it (helper lost after a
+    // restart or in a nested shell, parse error) or a program waiting for
+    // input (Read-Host, a y/n question) took it as its answer. The helper
+    // never ran, so nothing executed. Not for queued commands: bash echoes
+    // type-ahead while the previous command is still printing.
+    if (settled && scan.state === "not_started" && consumedWithoutStart(lines, o.id, rec)) {
+      const echoPrompt = promptOf(lines, o.id, rec.shell);
+      const takenByProgram = !!echoPrompt && !isShellPromptLine(echoPrompt, rec.paneId, rec.shell);
+      const last = lines[lines.length - 1];
+      // Retype once, but only at a real shell prompt: otherwise the next
+      // question of the same program would get our line as well.
+      if (!rec.retried && isShellPromptLine(last, rec.paneId, rec.shell)) {
+        if (takenByProgram) {
+          notes.push(`the first attempt was consumed as input by a program waiting at ${JSON.stringify(echoPrompt)}; it received the command line as its answer. Typed again at the shell prompt.`);
+        }
         if (rec.helperKey) helpersDefined.delete(rec.helperKey);
         rec.retried = true;
+        rec.echoesAtRetry = lines.filter((l) => l.includes(commandStart(rec.shell, o.id))).length;
         await typeCommand(rec.target, rec.shell, o.id, rec.command, rec.helperKey, true);
         lastSig = "";
         continue;
       }
       status = "failed_to_start";
-      notes.push("the shell went back to its prompt without running the command, twice; the screen tail below shows why.");
+      notes.push(
+        takenByProgram
+          ? `the command line was consumed as input by a program waiting at ${JSON.stringify(echoPrompt)}, and the pane is not back at a shell prompt; nothing ran. See the screen tail.`
+          : "the shell went back to its prompt without running the command, twice; the screen tail below shows why."
+      );
       break;
     }
     if (now - callStart >= o.timeoutMs) {
@@ -371,6 +426,8 @@ async function pollCommand(o: PollOpts): Promise<string> {
   }
 
   if (status !== "running" && status !== "not_started") release(o.id);
+  // The shell ran our line here, so what stood before it is a real prompt.
+  if (rec && scan.state === "done") learnPrompt(rec.paneId, promptOf(lines, o.id, rec.shell));
 
   let out = scan.output;
   if (status === "failed_to_start") out = lines.slice(-15);
@@ -406,7 +463,7 @@ server.registerTool(
   "run_command",
   {
     description:
-      "Run a shell command in a pane and wait for it to finish. Returns only this command's output and its exit code — no fixed sleeps. Works with pwsh/powershell, cmd, bash/zsh/sh (incl. wsl) and fish; the shell is detected from the pane's foreground process. The pane must be at a shell prompt; half-typed text in the input line is cleared first (and reported). A pane still running an earlier run_command is refused (pane busy) unless queue=true. If the timeout expires the command keeps running and status 'running' is returned with an id for wait_for. Statuses: completed, interrupted (Ctrl+C), running, not_started (still queued), failed_to_start (the shell rejected the line; screen tail included), cancelled. Variables and cd persist in the session. One line only: join statements with ';' (or '&' in cmd). For interactive programs use send_keys + wait_for instead.",
+      "Run a shell command in a pane and wait for it to finish. Returns only this command's output and its exit code — no fixed sleeps. Works with pwsh/powershell, cmd, bash/zsh/sh (incl. wsl) and fish; the shell is detected from the pane's foreground process. The pane must be at a shell prompt: if the cursor line looks like a program waiting for input ('Password:', '[y/N]') the call is refused (force=true overrides); half-typed text in the input line is cleared first (and reported). A pane still running an earlier run_command is refused (pane busy) unless queue=true. If the timeout expires the command keeps running and status 'running' is returned with an id for wait_for. Statuses: completed, interrupted (Ctrl+C), running, not_started (still queued), failed_to_start (the line was consumed without running: rejected by the shell, or taken as input by a program; screen tail included), cancelled. Variables and cd persist in the session. One line only: join statements with ';' (or '&' in cmd). For interactive programs use send_keys + wait_for instead.",
     inputSchema: {
       target: z.string().describe(targetDesc),
       command: z.string().min(1).describe("Command line to run (single line)"),
@@ -423,12 +480,16 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("Type the command even if an earlier run_command in this pane has not finished; it runs after that one (default: false = refuse)"),
+      force: z
+        .boolean()
+        .optional()
+        .describe("Type even if the cursor line looks like a program asking for input ('Question:', '[y/N]') rather than a shell prompt (default: false = refuse)"),
       max_lines: z.number().int().min(1).max(20000).optional().describe("Return at most the last N output lines (default: 500)"),
       unwrap: z.boolean().optional().describe("Re-join lines soft-wrapped at the pane width (default: true)"),
     },
     annotations: { destructiveHint: true, openWorldHint: true },
   },
-  ({ target, command, timeout_ms = 30000, shell = "auto", queue = false, max_lines = 500, unwrap = true }) =>
+  ({ target, command, timeout_ms = 30000, shell = "auto", queue = false, force = false, max_lines = 500, unwrap = true }) =>
     run(async () => {
       validateTarget(target, "target");
       if (/[\r\n]/.test(command)) {
@@ -442,7 +503,10 @@ server.registerTool(
         const prev = commands.get(busyId);
         const lines = await captureLines(info.target, "all");
         const s = scanCommand(lines, busyId);
-        if (s.state === "done" || !prev || prev.cancelled || (detectShell(info.command) && backAtPrompt(lines, busyId, prev))) {
+        const consumed =
+          !!prev && s.state === "not_started" && consumedWithoutStart(lines, busyId, prev) &&
+          isShellPromptLine(lines[lines.length - 1], prev.paneId, prev.shell);
+        if (s.state === "done" || !prev || prev.cancelled || consumed || (detectShell(info.command) && backAtPrompt(lines, busyId, prev))) {
           release(busyId);
         } else {
           const secs = Math.round((Date.now() - prev.startedAt) / 1000);
@@ -470,6 +534,18 @@ server.registerTool(
       }
 
       const screen = await captureLines(info.target, "visible");
+      const queued = !!busyPanes.get(info.paneId);
+      // The foreground process is the shell, but the shell itself may be
+      // running something that waits for input (Read-Host, a y/n question
+      // asked by a script). Typing there would hand our line to it as the
+      // answer. Refuse when the cursor line looks like such a question.
+      const cursorLine = screen[info.cursorY] ?? "";
+      if (!force && !queued && cursorLine.trim() && !isShellPromptLine(cursorLine, info.paneId, kind) && looksLikeInputRequest(cursorLine)) {
+        throw new Error(
+          `pane ${info.target} is not at a shell prompt: the cursor line is ${JSON.stringify(cursorLine.trimEnd())}, so a program seems to be waiting for input. ` +
+            `Answer it with send_keys {text: ...}, cancel it with send_keys keys=['C-c'], or pass force=true if this really is your shell's prompt.`
+        );
+      }
       const id = randomBytes(4).toString("hex");
       const helperKey = helperDefinition(kind) ? `${info.paneId}|${info.panePid}|${kind}` : null;
       remember(id, {
@@ -481,9 +557,10 @@ server.registerTool(
         lineBefore: screen.length ? screen[screen.length - 1] : "",
         helperKey,
         retried: false,
+        echoesAtRetry: 0,
         cancelled: false,
+        queued,
       });
-      const queued = !!busyPanes.get(info.paneId);
       busyPanes.set(info.paneId, id);
       await typeCommand(info.target, kind, id, command, helperKey, !queued);
       return pollCommand({ target: info.target, id, timeoutMs: timeout_ms, maxLines: max_lines, unwrap });
@@ -654,6 +731,14 @@ async function finishCreate(paneTarget: string, waitReadyFlag: boolean | undefin
       await sendKeyNames(info.target, ["Enter"]);
       helpersDefined.add(key);
       await waitScreen({ target: info.target, idleMs: 500, timeoutMs: 10000 });
+      // If the line reached a shell that was still starting up, parts can get
+      // lost and leave pwsh in a continuation prompt (>>). Revert it; the
+      // helper is then defined again with the first run_command.
+      const after = await captureLines(info.target, "visible");
+      if ((after[after.length - 1] ?? "").trimStart().startsWith(">>")) {
+        await sendKeyNames(info.target, ["Escape"]);
+        helpersDefined.delete(key);
+      }
     }
   }
   return " Shell is ready.";

@@ -42,7 +42,8 @@ The helper prints `__MCP_BEG_<id>` before the command and `__MCP_END_<id>_<exit 
 - **Ctrl+C (other shells)**: when the shell's prompt comes back without an END marker and the screen is quiet, the result is `status: interrupted` with no exit code.
 - **Busy pane**: while an earlier `run_command` in the pane has not finished, a new one is refused with `pane … is busy with command <id>`. `queue: true` types it anyway, and it runs after the first one.
 - **Half-typed input**: text left in the input line (for example by `send_keys` with `enter: false`) is cleared before the command is typed. pwsh and cmd get `Escape`, bash, zsh and fish get `C-e C-u`. The result reports what was cleared. A queued command does not clear anything, because the keys would reach the program that is still running.
-- **Rejected line**: when the shell returns to its prompt without a start marker, nothing has run (the helper was lost after a restart, a nested shell does not know it, or the line failed to parse). The helper is defined again and the command retyped, once. If that fails too, the result is `failed_to_start` with the screen tail, and the pane is released. The prompt is taken from the echo of the command line itself, so leftover input cannot spoil this check.
+- **A program waiting for input**: the foreground process can be the shell itself while a script in it waits at `Read-Host`, a `[y/N]` question, etc. If the cursor line looks like such a question (`Question:`, `Password:`, `Continue?`, `[y/N]`) and not like a shell prompt, the call is refused with `pane … is not at a shell prompt`. Shell prompts are recognised by their default shapes (`PS C:\>`, `C:\>`, `$ `, `user@host:~$ `) and by prompts the pane has already shown in front of commands that ran, which covers custom prompts. `force: true` skips the check.
+- **Consumed line**: if our line was echoed, more output followed, no start marker appeared and the screen went quiet, then the line was consumed without running. Either the shell rejected it (the helper was lost after a restart, a nested shell does not know it, or the line failed to parse), or a program took it as its answer. The helper never ran, so nothing executed. If the pane is back at a shell prompt, the helper is defined again and the command retyped, once; the result notes it if a program received the line. Otherwise, or if the retry fails too, the result is `failed_to_start` with the screen tail, and the pane is released.
 - **Ctrl+C on a pending command**: `send_keys keys=["C-c"]` cancels a `run_command` that has not started yet (queued). The shell discards the type-ahead, the command reports `cancelled`, and the pane is released.
 - The pane must be at a shell prompt. If something else is in the foreground (`node`, `ping`, `ssh`, …) the call is refused with a hint. Inside `ssh` to a Linux host pass `shell: "posix"`.
 - One line only: join statements with `;` (`&` in cmd).
@@ -84,6 +85,7 @@ First line of the result is a header: `[pane w:0.0 | mode=last | returned 10/312
 | `timeout_ms` | `30000` | max 600000; `0` = start and return |
 | `shell` | `auto` | `pwsh` / `cmd` / `posix` / `fish` |
 | `queue` | `false` | type even if an earlier `run_command` in this pane is still running |
+| `force` | `false` | type even if the cursor line looks like a program asking for input |
 | `max_lines` | `500` | tail of output to return |
 | `unwrap` | `true` | re-join soft-wrapped lines |
 
@@ -105,7 +107,7 @@ output (3 lines):
 | `interrupted` | stopped by Ctrl+C; `exit_code` is set in pwsh, unknown in other shells |
 | `running` | timeout hit and the command continues; call `wait_for` with `command_id` |
 | `not_started` | the shell has not picked the command up yet (still queued behind something) |
-| `failed_to_start` | the shell rejected the line twice without running it; the screen tail is returned instead of output |
+| `failed_to_start` | the line was consumed without running (rejected by the shell, or taken as input by a program) and could not be retyped; the screen tail is returned instead of output |
 | `cancelled` | Ctrl+C was sent before the command started; it was not run |
 
 `waited_ms` counts from the start of this call, `total_ms` from the moment the command was sent.

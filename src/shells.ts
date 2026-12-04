@@ -136,6 +136,32 @@ export function clearLineKeys(kind: ShellKind): string[] {
   return kind === "pwsh" || kind === "cmd" ? ["Escape"] : ["C-e", "C-u"];
 }
 
+/**
+ * Default prompt shapes, matched at the start of the line (half-typed input
+ * may follow). Custom prompts (oh-my-posh, starship) are learned per pane
+ * from the echo of commands that ran, see index.ts.
+ */
+const PROMPT_SHAPES: Record<ShellKind, RegExp> = {
+  pwsh: /^PS .*?> ?/, // PS C:\dir>
+  cmd: /^[A-Za-z]:\\[^>]*>/, // C:\dir>
+  posix: /^(\S*[$#%]|.*[$#%]) /, // $ , user@host:~$ , root@x:/# , zsh %
+  fish: /^\S.*?> /, // user@host ~>
+};
+
+export function looksLikeShellPrompt(line: string, kind: ShellKind): boolean {
+  const l = line.trimEnd();
+  return PROMPT_SHAPES[kind].test(l + " ");
+}
+
+/**
+ * Whether a line looks like a program asking for input rather than a shell
+ * prompt: 'Question:', 'Password:', 'Continue? ', '[y/N]', '(yes/no)'.
+ */
+export function looksLikeInputRequest(line: string): boolean {
+  const l = line.trimEnd();
+  return /[:?]$/.test(l) || /[[(]\s*[yn](es)?\s*\/\s*[yn](o)?\s*[\])]\s*:?$/i.test(l);
+}
+
 export interface CommandScan {
   /** not_started: no marker yet; running: BEG seen; done: END seen. */
   state: "not_started" | "running" | "done";

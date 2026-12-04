@@ -128,6 +128,27 @@ try {
     out = await call("run_command", { target: P, command: '"clean"' });
     check("half-typed input cleared, command runs", field(out, "status") === "completed" && outputOf(out).trim() === "clean" && /cleared half-typed input.*part1/.test(out), out);
 
+    // --- feedback round 4: a program waiting for input (Read-Host started via send_keys) ---
+    await call("send_keys", { target: P, text: '$q = Read-Host "Question"', wait_pattern: "Question", timeout_ms: 10000 });
+    out = await call("run_command", { target: P, command: "'should not be typed'" });
+    check("refused while a program waits for input", /not at a shell prompt/.test(out) && /Question/.test(out), out);
+    await call("send_keys", { target: P, text: "answer", wait_idle_ms: 600 });
+    out = await call("run_command", { target: P, command: "$q" });
+    check("the program got the real answer", outputOf(out).trim() === "answer", out);
+
+    // force=true: the line is eaten by Read-Host, then typed again at the shell prompt
+    await call("send_keys", { target: P, text: '$q2 = Read-Host "Question2"', wait_pattern: "Question2", timeout_ms: 10000 });
+    out = await call("run_command", { target: P, command: "'forced'", force: true, timeout_ms: 15000 });
+    check("force: consumed line detected, retyped at prompt", field(out, "status") === "completed" && outputOf(out).trim() === "forced" && /consumed as input by a program/.test(out), out);
+
+    // force=true while the program asks again right away: failed_to_start, pane released
+    await call("send_keys", { target: P, text: '$a = Read-Host "Q1"; $b = Read-Host "Q2"', wait_pattern: "Q1", timeout_ms: 10000 });
+    out = await call("run_command", { target: P, command: "'x'", force: true, timeout_ms: 15000 });
+    check("force: next question -> failed_to_start", field(out, "status") === "failed_to_start" && /Q2/.test(out), out);
+    await call("send_keys", { target: P, text: "b", wait_idle_ms: 600 });
+    out = await call("run_command", { target: P, command: "'released'" });
+    check("pane released after failed_to_start", outputOf(out).trim() === "released", out);
+
     // Ctrl+C cancels a queued command that has not started, and frees the pane
     out = await call("run_command", { target: P, command: "Start-Sleep 15; 'A done'", timeout_ms: 800 });
     const qa = field(out, "id");
