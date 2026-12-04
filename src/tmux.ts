@@ -181,6 +181,30 @@ export async function sendLiteral(target: string, textToType: string): Promise<v
   await tmuxRaw("send-keys", "-t", target, "-l", "--", textToType);
 }
 
+const KEY_NAMES = new Set(
+  [
+    "Enter", "Escape", "Tab", "BTab", "Space", "BSpace",
+    "Up", "Down", "Left", "Right", "Home", "End",
+    "PageUp", "PgUp", "PPage", "PageDown", "PgDn", "NPage",
+    "Insert", "IC", "Delete", "DC",
+    "KPEnter", "KP/", "KP*", "KP-", "KP+", "KP.",
+    ...Array.from({ length: 20 }, (_, i) => `F${i + 1}`),
+    ...Array.from({ length: 10 }, (_, i) => `KP${i}`),
+  ].map((k) => k.toLowerCase())
+);
+
+/**
+ * Whether `k` is a tmux key name: a named key or a single character,
+ * optionally with C- / M- / S- modifiers ('C-c', 'M-Left', 'S-F5'), or ^X.
+ * Anything else would be typed by tmux as literal text.
+ */
+export function isKeyName(k: string): boolean {
+  if (/^\^.$/u.test(k)) return true;
+  const base = k.replace(/^(?:[CMS]-)+(?=.)/i, "");
+  if ([...base].length === 1) return true;
+  return KEY_NAMES.has(base.toLowerCase());
+}
+
 /**
  * Press keys given in tmux key notation ('Enter', 'C-c', 'Up', 'Escape', 'F5', ...).
  *

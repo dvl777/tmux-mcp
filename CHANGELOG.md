@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+- fix: `send_keys` rejects `keys` entries that are not tmux key names (tmux typed them as text without Enter, so a prompt waited silently, e.g. an agent with the pre-0.6 schema passing an answer in `keys`). The error points to `text`
+- feat: the `send_keys` result states what was sent: `text "…" + keys [...] + Enter / no Enter`
+- docs: `keys` and `enter` defaults spelled out in the tool schema
+
 ## 0.6.0
 
 - fix: Ctrl+C under psmux. Panes start in a new process group with Ctrl+C disabled, so nothing could interrupt a command. The pwsh helper re-enables it (`SetConsoleCtrlHandler(NULL, FALSE)`), new pwsh panes get the helper at creation, and `C-c` is sent as a raw `0x03`

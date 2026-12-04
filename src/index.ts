@@ -11,6 +11,7 @@ import {
   sendKeyNames,
   sendLiteral,
   sleep,
+  isKeyName,
   tmux,
   tmuxBin,
   tmuxVersion,
@@ -513,8 +514,13 @@ server.registerTool(
       keys: z
         .union([z.array(z.string()).min(1), z.string()])
         .optional()
-        .describe("tmux key names to press after the text, e.g. ['C-c'] or ['Up','Enter']. A single string is one key name."),
-      enter: z.boolean().optional().describe("Press Enter at the end (default: true when only text is given, false when keys are given)"),
+        .describe(
+          "Key names ONLY, never text: ['C-c'], ['Enter'], ['Up','Enter'], ['Escape'], ['y']. Pressed after `text`. A single string is one key name. Anything that is not a key name is rejected — put text in `text`."
+        ),
+      enter: z
+        .boolean()
+        .optional()
+        .describe("Press Enter at the end. Default: true when only `text` is given (answering a prompt needs nothing more); false as soon as `keys` is given"),
       wait_ms: z.number().int().min(0).max(60000).optional().describe("Fixed wait before capturing when no wait_pattern / wait_idle_ms is given (default: 400)"),
       wait_pattern: z.string().optional().describe("JS regex to wait for in new output, e.g. '[Pp]assword:' or '\\$ $'"),
       wait_idle_ms: z.number().int().min(100).max(600000).optional().describe("Return once the screen has been quiet this long"),
@@ -528,6 +534,16 @@ server.registerTool(
       validateTarget(target, "target");
       const keyList = keys === undefined ? [] : Array.isArray(keys) ? keys : [keys];
       if (typed === undefined && !keyList.length) throw new Error("give text and/or keys");
+      // tmux types an unknown key name as text, so `keys: "hello"` would be
+      // typed without Enter and the program would silently wait for input.
+      const bad = keyList.filter((k) => !isKeyName(k));
+      if (bad.length) {
+        throw new Error(
+          `not tmux key name(s): ${bad.map((k) => JSON.stringify(k)).join(", ")}. ` +
+            `To type text use the text parameter, e.g. send_keys {text: ${JSON.stringify(bad.join(" "))}} — Enter is pressed after it by default. ` +
+            `keys takes key names only: ['C-c'], ['Enter'], ['Up','Enter'], ['Escape'], ['y'].`
+        );
+      }
       const pressEnter = enter ?? (typed !== undefined && !keyList.length);
 
       let re: RegExp | undefined;
@@ -548,7 +564,12 @@ server.registerTool(
         await sleep(wait_ms);
       }
       const screen = await tail(target, capture_lines);
-      return `Sent to ${target}.\n${waitInfo}\nPane output (last ${screen.length} lines):\n${screen.join("\n")}`;
+      const sent = [
+        typed !== undefined ? `text ${JSON.stringify(typed)}` : "",
+        keyList.length ? `keys [${keyList.join(", ")}]` : "",
+        pressEnter ? "Enter" : "no Enter",
+      ].filter(Boolean).join(" + ");
+      return `Sent to ${target}: ${sent}.\n${waitInfo}\nPane output (last ${screen.length} lines):\n${screen.join("\n")}`;
     })
 );
 

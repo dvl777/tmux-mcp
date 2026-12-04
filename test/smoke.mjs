@@ -82,7 +82,14 @@ try {
     });
     check("send_keys wait_pattern", /status: matched/.test(out), out);
     out = await call("send_keys", { target: P, text: "Bob", wait_pattern: "^Hello Bob$", timeout_ms: 10000 });
-    check("answer prompt, wait for reply", /status: matched/.test(out), out);
+    check("answer prompt, wait for reply", /status: matched/.test(out) && /\+ Enter\./.test(out), out);
+
+    // old-schema mistake: text passed as keys -> loud error instead of a silent hang
+    out = await call("send_keys", { target: P, keys: "Андрей" });
+    check("text in keys is rejected with a hint", /not tmux key name/.test(out) && /text parameter/.test(out), out);
+    out = await call("send_keys", { target: P, text: "$n = Read-Host 'Имя'; \"Привет $n\"", wait_pattern: "Имя", timeout_ms: 10000 });
+    out = await call("send_keys", { target: P, text: "Андрей", wait_pattern: "^Привет Андрей$", timeout_ms: 10000 });
+    check("cyrillic answer + default Enter", /status: matched/.test(out), out);
 
     out = await call("wait_for", { target: P, idle_ms: 500, timeout_ms: 5000 });
     check("wait_for idle", /status: idle/.test(out), out);
