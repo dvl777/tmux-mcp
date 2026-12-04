@@ -123,6 +123,25 @@ try {
     out = await call("run_command", { target: P, command: "'after interrupt'" });
     check("pane usable after interrupt", outputOf(out).trim() === "after interrupt", out);
 
+    // --- feedback round 3: half-typed input left in the prompt ---
+    await call("send_keys", { target: P, text: '"part1"', enter: false });
+    out = await call("run_command", { target: P, command: '"clean"' });
+    check("half-typed input cleared, command runs", field(out, "status") === "completed" && outputOf(out).trim() === "clean" && /cleared half-typed input.*part1/.test(out), out);
+
+    // Ctrl+C cancels a queued command that has not started, and frees the pane
+    out = await call("run_command", { target: P, command: "Start-Sleep 15; 'A done'", timeout_ms: 800 });
+    const qa = field(out, "id");
+    out = await call("run_command", { target: P, command: "'B ran'", queue: true, timeout_ms: 0 });
+    const qb = field(out, "id");
+    out = await call("send_keys", { target: P, keys: ["C-c"], wait_ms: 1500 });
+    check("Ctrl+C cancels pending command", out.includes(`Pending run_command ${qb} cancelled`), out);
+    out = await call("wait_for", { target: P, command_id: qb, timeout_ms: 3000 });
+    check("cancelled command reports cancelled", field(out, "status") === "cancelled", out);
+    out = await call("wait_for", { target: P, command_id: qa, timeout_ms: 5000 });
+    check("running command reports interrupted", field(out, "status") === "interrupted", out);
+    out = await call("run_command", { target: P, command: "'free again'" });
+    check("pane free after cancel", outputOf(out).trim() === "free again", out);
+
     out = await call("run_command", { target: P, command: "Start-Sleep 2; 'first'", timeout_ms: 0 });
     out = await call("run_command", { target: P, command: "'queued'", queue: true, timeout_ms: 10000 });
     check("queue=true runs after the busy command", field(out, "status") === "completed" && outputOf(out).trim() === "queued", out);
@@ -152,6 +171,19 @@ try {
   check("bash: Ctrl+C -> interrupted (prompt fallback)", field(out, "status") === "interrupted", out);
   out = await call("run_command", { target: `${S}:b`, command: "echo after" });
   check("bash: usable after interrupt", outputOf(out).trim() === "after", out);
+
+  // half-typed input in bash
+  await call("send_keys", { target: `${S}:b`, text: "echo part1", enter: false });
+  out = await call("run_command", { target: `${S}:b`, command: "echo clean" });
+  check("bash: half-typed input cleared", outputOf(out).trim() === "clean" && /cleared half-typed input/.test(out), out);
+
+  // an alias shadowing the helper makes the shell reject every attempt -> failed_to_start, pane released
+  out = await call("run_command", { target: `${S}:b`, command: "alias __mcp='echo broken #'" });
+  out = await call("run_command", { target: `${S}:b`, command: "echo hi", timeout_ms: 10000 });
+  check("bash: failed_to_start with screen tail", field(out, "status") === "failed_to_start" && /broken/.test(out), out);
+  await call("send_keys", { target: `${S}:b`, text: "unalias __mcp", wait_idle_ms: 800 });
+  out = await call("run_command", { target: `${S}:b`, command: "echo recovered" });
+  check("bash: pane not left busy after failed_to_start", outputOf(out).trim() === "recovered", out);
 
   out = await call("list_panes", { target: S });
   check("list_panes has targets", out.includes(`"target": "${S}:0.0"`), out);

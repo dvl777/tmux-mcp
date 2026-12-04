@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.2
+
+- fix: half-typed input left in the prompt (e.g. `send_keys` with `enter: false`) was glued in front of the command, the line failed to parse, and the pane stayed `not_started` and busy for good, even after Ctrl+C. Now:
+  - the input line is cleared before typing (`Escape` in pwsh/cmd, `C-e C-u` in POSIX shells/fish), and the result reports what was cleared
+  - the prompt is taken from the echo of our own command line, not from a screen snapshot that could include leftover input
+  - a line the shell rejects is retyped once (nothing ran, so it is safe), then reported as `failed_to_start` with the screen tail, and the pane is released
+  - Ctrl+C via `send_keys` cancels a pending (not yet started) `run_command`: status `cancelled`, pane released
+- docs: `history_size` and `cursor` in the `capture_pane` header explained
+
 ## 0.6.1
 
 - fix: `send_keys` rejects `keys` entries that are not tmux key names (tmux typed them as text without Enter, so a prompt waited silently, e.g. an agent with the pre-0.6 schema passing an answer in `keys`). The error points to `text`

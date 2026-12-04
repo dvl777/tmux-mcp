@@ -109,6 +109,33 @@ export function commandLine(kind: ShellKind, id: string, command: string): strin
   }
 }
 
+/**
+ * Text our command line starts with. Its echo on screen is "<prompt><this>…",
+ * so whatever stands before it on that line is the shell's prompt.
+ */
+export function commandStart(kind: ShellKind, id: string): string {
+  switch (kind) {
+    case "pwsh":
+      return `. __mcp ${id} `;
+    case "posix":
+      return `__mcp ${id} `;
+    case "cmd":
+      return `echo __MCP^_BEG_${id} `;
+    case "fish":
+      return `printf '__MCP_%s_${id}\\n' BEG;`;
+  }
+}
+
+/**
+ * Keys that empty the shell's input line, so half-typed text left by an
+ * earlier send_keys is not glued in front of our command. Harmless on an
+ * empty line. Escape is RevertLine in PSReadLine (Windows mode) and clears
+ * the line in cmd; readline / zle / fish: end of line, then kill to start.
+ */
+export function clearLineKeys(kind: ShellKind): string[] {
+  return kind === "pwsh" || kind === "cmd" ? ["Escape"] : ["C-e", "C-u"];
+}
+
 export interface CommandScan {
   /** not_started: no marker yet; running: BEG seen; done: END seen. */
   state: "not_started" | "running" | "done";

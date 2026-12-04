@@ -18,7 +18,16 @@ import {
   unwrapLines,
   validateTarget,
 } from "./tmux.js";
-import { commandLine, detectShell, helperDefinition, scanCommand, SHELL_KINDS, type ShellKind } from "./shells.js";
+import {
+  clearLineKeys,
+  commandLine,
+  commandStart,
+  detectShell,
+  helperDefinition,
+  scanCommand,
+  SHELL_KINDS,
+  type ShellKind,
+} from "./shells.js";
 import { POLL_MS, takeBaseline, waitReady, waitScreen } from "./wait.js";
 
 // The single-file bundle (npm run bundle) has no package.json next to it, so
@@ -184,7 +193,7 @@ server.registerTool(
   "capture_pane",
   {
     description:
-      "Read a pane's text. mode 'last' (default) returns exactly the last N lines of scrollback+screen (trailing blank screen rows dropped), 'visible' the current screen, 'all' the whole scrollback. A header line reports history_size, cursor position, pane size and the foreground command. Pane output may contain secrets (tokens, keys): do not repeat them back needlessly.",
+      "Read a pane's text. mode 'last' (default) returns exactly the last N lines of scrollback+screen (trailing blank screen rows dropped), 'visible' the current screen, 'all' the whole scrollback. A header line reports history_size (lines scrolled off the top into scrollback; the visible screen rows are not counted, so it is 0 until the screen has filled once), cursor position (column,row on the visible screen), pane size and the foreground command. Pane output may contain secrets (tokens, keys): do not repeat them back needlessly.",
     inputSchema: {
       target: z.string().describe(targetDesc),
       mode: z.enum(["last", "visible", "all"]).optional().describe("What to capture (default: last)"),
@@ -216,17 +225,21 @@ server.registerTool(
 // Running commands
 // ---------------------------------------------------------------------------
 
+type CommandStatus = "completed" | "interrupted" | "running" | "not_started" | "failed_to_start" | "cancelled";
+
 interface CommandRecord {
   target: string;
   paneId: string;
   command: string;
   shell: ShellKind;
   startedAt: number;
-  /** Last non-empty screen line before the command was typed (the prompt). */
-  prompt: string;
+  /** Last screen line before our input, to report half-typed text we cleared. */
+  lineBefore: string;
   /** Key in helpersDefined if this command relies on the __mcp helper. */
   helperKey: string | null;
   retried: boolean;
+  /** Ctrl+C was sent before the command ever started. */
+  cancelled: boolean;
 }
 const commands = new Map<string, CommandRecord>();
 /** paneId -> id of the run_command that has not finished there yet. */
@@ -248,17 +261,38 @@ function release(id: string) {
 }
 
 /**
- * The shell is back at the prompt it showed before the command, and the
- * command line we typed is on screen: the shell consumed our input and
- * finished with it, even though no END marker was printed.
+ * The prompt the command was typed at, taken from the echo of our own command
+ * line ("<prompt>. __mcp <id> '…'"), so text that was already sitting in the
+ * input line cannot spoil it. The last echo wins (a retry types it again).
+ * Empty if the echo is not on screen, or carries no prompt (bash echoes
+ * type-ahead without one while the previous command still runs).
  */
-function backAtPrompt(lines: string[], id: string, rec: CommandRecord): boolean {
-  if (!rec.prompt.trim() || !lines.length) return false;
-  if (lines[lines.length - 1].trimEnd() !== rec.prompt.trimEnd()) return false;
-  return lines.some((l) => l.includes(id) && !l.trimStart().startsWith("__MCP_"));
+function promptOf(lines: string[], id: string, kind: ShellKind): string {
+  const start = commandStart(kind, id);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const at = lines[i].indexOf(start);
+    if (at >= 0) return lines[i].slice(0, at).trimEnd();
+  }
+  return "";
 }
 
-async function typeCommand(target: string, kind: ShellKind, id: string, command: string, helperKey: string | null) {
+/** The shell is back at the prompt our command was typed at. */
+function backAtPrompt(lines: string[], id: string, rec: CommandRecord): boolean {
+  const prompt = promptOf(lines, id, rec.shell);
+  return !!prompt && !!lines.length && lines[lines.length - 1].trimEnd() === prompt;
+}
+
+/** Half-typed input that stood after the prompt before we cleared the line. */
+function clearedInput(lines: string[], id: string, rec: CommandRecord): string {
+  const prompt = promptOf(lines, id, rec.shell);
+  const before = rec.lineBefore.trimEnd();
+  if (!prompt || !before.startsWith(prompt)) return "";
+  return before.slice(prompt.length).trim();
+}
+
+async function typeCommand(target: string, kind: ShellKind, id: string, command: string, helperKey: string | null, clear: boolean) {
+  // Not when queued: the keys would go to the program that is still running.
+  if (clear) await sendKeyNames(target, clearLineKeys(kind));
   if (helperKey && !helpersDefined.has(helperKey)) {
     await sendLiteral(target, helperDefinition(kind)!);
     await sendKeyNames(target, ["Enter"]);
@@ -281,18 +315,25 @@ async function pollCommand(o: PollOpts): Promise<string> {
   const callStart = Date.now();
   let lastSig = "";
   let lastChange = callStart;
+  let lines: string[] = [];
   let scan = scanCommand([], o.id);
-  let status: "completed" | "interrupted" | "running" | "not_started";
+  let status: CommandStatus;
   let width = 0;
   const notes: string[] = [];
 
   for (;;) {
-    const [lines, info] = await Promise.all([captureLines(o.target, "all"), paneInfo(o.target)]);
+    let info;
+    [lines, info] = await Promise.all([captureLines(o.target, "all"), paneInfo(o.target)]);
     width = info.width;
     scan = scanCommand(lines, o.id);
     if (scan.state === "done") {
       status = scan.interrupted ? "interrupted" : "completed";
       if (scan.interrupted) notes.push("interrupted (Ctrl+C); exit_code is what the shell reported at that moment.");
+      break;
+    }
+    if (rec?.cancelled && scan.state === "not_started") {
+      status = "cancelled";
+      notes.push("Ctrl+C was sent before the command started; it was not run.");
       break;
     }
     const now = Date.now();
@@ -307,17 +348,19 @@ async function pollCommand(o: PollOpts): Promise<string> {
         notes.push("the prompt came back without an end marker (Ctrl+C, or the shell aborted the line); exit code unknown.");
         break;
       }
-      if (rec.helperKey && !rec.retried) {
-        // The shell never ran the helper: it was restarted, or this is a
-        // nested shell where __mcp is not defined. Define it and type again.
-        helpersDefined.delete(rec.helperKey);
+      // No start marker and the shell is back at its prompt: the command line
+      // was rejected before anything ran (helper missing after a shell
+      // restart or in a nested shell, a parse error...). Nothing has
+      // executed, so typing it once more is safe.
+      if (!rec.retried) {
+        if (rec.helperKey) helpersDefined.delete(rec.helperKey);
         rec.retried = true;
-        await typeCommand(rec.target, rec.shell, o.id, rec.command, rec.helperKey);
+        await typeCommand(rec.target, rec.shell, o.id, rec.command, rec.helperKey, true);
         lastSig = "";
         continue;
       }
-      status = "not_started";
-      notes.push("the shell returned to its prompt without running the command (see capture_pane for the error).");
+      status = "failed_to_start";
+      notes.push("the shell went back to its prompt without running the command, twice; the screen tail below shows why.");
       break;
     }
     if (now - callStart >= o.timeoutMs) {
@@ -327,10 +370,10 @@ async function pollCommand(o: PollOpts): Promise<string> {
     await sleep(POLL_MS);
   }
 
-  const finished = status !== "running" && !(status === "not_started" && notes.length === 0);
-  if (finished) release(o.id);
+  if (status !== "running" && status !== "not_started") release(o.id);
 
   let out = scan.output;
+  if (status === "failed_to_start") out = lines.slice(-15);
   if (o.unwrap) out = unwrapLines(out, width);
   while (out.length && out[out.length - 1].trim() === "") out.pop();
   const total = out.length;
@@ -341,15 +384,21 @@ async function pollCommand(o: PollOpts): Promise<string> {
   if (status === "completed" || (status === "interrupted" && scan.exitCode !== null)) head.push(`exit_code: ${scan.exitCode}`);
   head.push(`id: ${o.id}`, `waited_ms: ${Date.now() - callStart}`);
   if (rec) head.push(`total_ms: ${Date.now() - rec.startedAt}`);
+  if (rec) {
+    const cleared = clearedInput(lines, o.id, rec);
+    if (cleared) notes.push(`cleared half-typed input from the prompt before running: ${JSON.stringify(cleared)}`);
+  }
   if (status === "running") {
     notes.push(`still running. Call wait_for with command_id='${o.id}' to keep waiting, or send_keys keys=['C-c'] to interrupt.`);
-  } else if (status === "not_started" && !finished) {
-    notes.push(`the shell has not started the command yet (input still queued). Call wait_for with command_id='${o.id}', or inspect with capture_pane.`);
+  } else if (status === "not_started") {
+    notes.push(
+      `the shell has not picked the command up yet (still queued behind something). Call wait_for with command_id='${o.id}', inspect with capture_pane, or cancel with send_keys keys=['C-c'].`
+    );
   }
   if (scan.startLost) notes.push("the start of the output scrolled out of tmux history; only the tail is available.");
   if (omitted) notes.push(`${omitted} earlier output lines omitted (raise max_lines or use capture_pane mode 'all').`);
   for (const n of notes) head.push(`note: ${n}`);
-  head.push(`output (${total} lines):`);
+  head.push(status === "failed_to_start" ? `screen (last ${total} lines):` : `output (${total} lines):`);
   return `${head.join("\n")}\n${out.join("\n")}`;
 }
 
@@ -357,7 +406,7 @@ server.registerTool(
   "run_command",
   {
     description:
-      "Run a shell command in a pane and wait for it to finish. Returns only this command's output and its exit code — no fixed sleeps. Works with pwsh/powershell, cmd, bash/zsh/sh (incl. wsl) and fish; the shell is detected from the pane's foreground process. The pane must be at a shell prompt; a pane still running an earlier run_command is refused (pane busy) unless queue=true. If the timeout expires the command keeps running and status 'running' is returned with an id for wait_for. Statuses: completed, interrupted (Ctrl+C), running, not_started. Variables and cd persist in the session. One line only: join statements with ';' (or '&' in cmd). For interactive programs use send_keys + wait_for instead.",
+      "Run a shell command in a pane and wait for it to finish. Returns only this command's output and its exit code — no fixed sleeps. Works with pwsh/powershell, cmd, bash/zsh/sh (incl. wsl) and fish; the shell is detected from the pane's foreground process. The pane must be at a shell prompt; half-typed text in the input line is cleared first (and reported). A pane still running an earlier run_command is refused (pane busy) unless queue=true. If the timeout expires the command keeps running and status 'running' is returned with an id for wait_for. Statuses: completed, interrupted (Ctrl+C), running, not_started (still queued), failed_to_start (the shell rejected the line; screen tail included), cancelled. Variables and cd persist in the session. One line only: join statements with ';' (or '&' in cmd). For interactive programs use send_keys + wait_for instead.",
     inputSchema: {
       target: z.string().describe(targetDesc),
       command: z.string().min(1).describe("Command line to run (single line)"),
@@ -393,12 +442,12 @@ server.registerTool(
         const prev = commands.get(busyId);
         const lines = await captureLines(info.target, "all");
         const s = scanCommand(lines, busyId);
-        if (s.state === "done" || !prev || (detectShell(info.command) && backAtPrompt(lines, busyId, prev))) {
+        if (s.state === "done" || !prev || prev.cancelled || (detectShell(info.command) && backAtPrompt(lines, busyId, prev))) {
           release(busyId);
         } else {
           const secs = Math.round((Date.now() - prev.startedAt) / 1000);
           throw new Error(
-            `pane ${info.target} is busy with command ${busyId} (started ${secs}s ago: ${JSON.stringify(prev.command)}). ` +
+            `pane ${info.target} is busy with command ${busyId} (${s.state === "running" ? "running" : "not started yet"}, sent ${secs}s ago: ${JSON.stringify(prev.command)}). ` +
               `Wait for it (wait_for command_id='${busyId}'), interrupt it (send_keys keys=['C-c']), or pass queue=true to run after it.`
           );
         }
@@ -420,16 +469,7 @@ server.registerTool(
         );
       }
 
-      // run_command returns as soon as the END marker shows up; the next prompt
-      // may still be on its way (Git Bash runs git first). Wait for it, so the
-      // prompt remembered for interrupt detection is the real one.
-      let screen = await captureLines(info.target, "visible");
-      for (const until = Date.now() + 2000; Date.now() < until; ) {
-        const last = screen.length ? screen[screen.length - 1].trim() : "";
-        if (last && !last.startsWith("__MCP_")) break;
-        await sleep(100);
-        screen = await captureLines(info.target, "visible");
-      }
+      const screen = await captureLines(info.target, "visible");
       const id = randomBytes(4).toString("hex");
       const helperKey = helperDefinition(kind) ? `${info.paneId}|${info.panePid}|${kind}` : null;
       remember(id, {
@@ -438,12 +478,14 @@ server.registerTool(
         command,
         shell: kind,
         startedAt: Date.now(),
-        prompt: screen.length ? screen[screen.length - 1] : "",
+        lineBefore: screen.length ? screen[screen.length - 1] : "",
         helperKey,
         retried: false,
+        cancelled: false,
       });
+      const queued = !!busyPanes.get(info.paneId);
       busyPanes.set(info.paneId, id);
-      await typeCommand(info.target, kind, id, command, helperKey);
+      await typeCommand(info.target, kind, id, command, helperKey, !queued);
       return pollCommand({ target: info.target, id, timeoutMs: timeout_ms, maxLines: max_lines, unwrap });
     })
 );
@@ -556,7 +598,23 @@ server.registerTool(
       if (typed !== undefined) await sendLiteral(target, typed);
       await sendKeyNames(target, pressEnter ? [...keyList, "Enter"] : keyList);
 
-      let waitInfo = "";
+      // Ctrl+C on a run_command that never started (stuck in the input line or
+      // queued): it will not run now, so stop treating the pane as busy.
+      // A started one is left alone: its END marker or the returning prompt
+      // reports it as interrupted.
+      let cancelNote = "";
+      if (keyList.some((k) => /^(C-c|\^c)$/i.test(k))) {
+        const info = await paneInfo(target);
+        const busyId = busyPanes.get(info.paneId);
+        const rec = busyId ? commands.get(busyId) : undefined;
+        if (busyId && rec && scanCommand(await captureLines(info.target, "all"), busyId).state === "not_started") {
+          rec.cancelled = true;
+          release(busyId);
+          cancelNote = `Pending run_command ${busyId} cancelled; the pane is free.\n`;
+        }
+      }
+
+      let waitInfo = cancelNote;
       if (re || wait_idle_ms !== undefined) {
         const r = await waitScreen({ target, pattern: re, idleMs: wait_idle_ms, timeoutMs: timeout_ms, baseline });
         waitInfo = formatWait(r, []) + "\n";

@@ -41,7 +41,9 @@ The helper prints `__MCP_BEG_<id>` before the command and `__MCP_END_<id>_<exit 
 - **Ctrl+C (pwsh)**: the pipeline is stopped and its output dropped, so the helper writes the END marker straight to the console with an `_i` suffix, and the result is `status: interrupted` with the exit code.
 - **Ctrl+C (other shells)**: when the shell's prompt comes back without an END marker and the screen is quiet, the result is `status: interrupted` with no exit code.
 - **Busy pane**: while an earlier `run_command` in the pane has not finished, a new one is refused with `pane … is busy with command <id>`. `queue: true` types it anyway, and it runs after the first one.
-- **Lost helper**: if the shell was restarted, or a nested shell does not know `__mcp`, the shell returns to its prompt without a start marker. The helper is then defined again and the command retyped, once.
+- **Half-typed input**: text left in the input line (for example by `send_keys` with `enter: false`) is cleared before the command is typed. pwsh and cmd get `Escape`, bash, zsh and fish get `C-e C-u`. The result reports what was cleared. A queued command does not clear anything, because the keys would reach the program that is still running.
+- **Rejected line**: when the shell returns to its prompt without a start marker, nothing has run (the helper was lost after a restart, a nested shell does not know it, or the line failed to parse). The helper is defined again and the command retyped, once. If that fails too, the result is `failed_to_start` with the screen tail, and the pane is released. The prompt is taken from the echo of the command line itself, so leftover input cannot spoil this check.
+- **Ctrl+C on a pending command**: `send_keys keys=["C-c"]` cancels a `run_command` that has not started yet (queued). The shell discards the type-ahead, the command reports `cancelled`, and the pane is released.
 - The pane must be at a shell prompt. If something else is in the foreground (`node`, `ping`, `ssh`, …) the call is refused with a hint. Inside `ssh` to a Linux host pass `shell: "posix"`.
 - One line only: join statements with `;` (`&` in cmd).
 - Output longer than `max_lines` (default 500) keeps the tail. If the start scrolled out of tmux history (`history-limit`, 2000 by default), the result says so.
@@ -69,7 +71,7 @@ Limitation: a **cmd.exe** pane started directly by psmux cannot be interrupted. 
 | `lines` | `150` | for `last` |
 | `unwrap` | `false` | re-join soft-wrapped lines |
 
-First line of the result is a header: `[pane w:0.0 | mode=last | returned 10/312 lines | history_size=258 | cursor=35,45 | size=156x46 | command=pwsh]`.
+First line of the result is a header: `[pane w:0.0 | mode=last | returned 10/312 lines | history_size=258 | cursor=35,45 | size=156x46 | command=pwsh]`. `history_size` counts only lines that scrolled off the top into scrollback, not the visible rows, so it stays 0 until the screen has filled once. `cursor` is column,row on the visible screen.
 
 ### Running
 
@@ -102,7 +104,9 @@ output (3 lines):
 | `completed` | finished, `exit_code` is set |
 | `interrupted` | stopped by Ctrl+C; `exit_code` is set in pwsh, unknown in other shells |
 | `running` | timeout hit and the command continues; call `wait_for` with `command_id` |
-| `not_started` | the shell has not picked the command up yet (still queued), or went back to its prompt without running it |
+| `not_started` | the shell has not picked the command up yet (still queued behind something) |
+| `failed_to_start` | the shell rejected the line twice without running it; the screen tail is returned instead of output |
+| `cancelled` | Ctrl+C was sent before the command started; it was not run |
 
 `waited_ms` counts from the start of this call, `total_ms` from the moment the command was sent.
 
