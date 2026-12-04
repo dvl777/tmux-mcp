@@ -15,7 +15,8 @@ Fork of [fr1sk/tmux-mcp](https://github.com/fr1sk/tmux-mcp), tuned for **psmux**
 | `capture_pane lines=10` returned 56 lines: `-S -N` means N history lines **plus** the whole screen | Captures everything and slices exactly N lines in JS. Modes `last` / `visible` / `all`, header with `history_size`, cursor, size, foreground command |
 | `send_keys` slept a fixed `wait_ms` (max 10 s), returned half-finished output, no exit code | New **`run_command`**: start/end markers, polls every 250 ms until the end marker, returns only the command's output + exit code; on timeout returns `status: running` + id |
 | `tmux wait-for` is a no-op in psmux (returns rc=0 instantly) | Not used anywhere. All waiting is screen polling |
-| Text sent without `-l`: typing `Enter` or `Up` pressed the key | Strings are sent with `send-keys -l`; key names go as an array |
+| Text sent without `-l`: typing `Enter` or `Up` pressed the key | Separate parameters: `text` is typed with `send-keys -l`, `keys` is an array of key names |
+| Ctrl+C via `send-keys` does nothing in a pwsh pane under psmux (see below) | Ctrl+C handling is re-enabled in the shell; `C-c` is sent as a raw `0x03` |
 | Long lines arrived split at the pane width (psmux ignores `-J`) | `unwrap` re-joins lines that fill the pane width exactly (default on in `run_command`) |
 | Tool descriptions told the agent to ask the user "Refresh / Send / Switch / Done" in a loop and to ask about every session/window/pane | Removed; server instructions tell the agent to choose targets itself |
 | — | New **`wait_for`**: regex on screen, screen idle, or completion of a `run_command` id |
@@ -25,21 +26,33 @@ Fork of [fr1sk/tmux-mcp](https://github.com/fr1sk/tmux-mcp), tuned for **psmux**
 
 ## How `run_command` works
 
-The command is typed literally and wrapped for the pane's shell (detected from `pane_current_command`):
+The shell is detected from `pane_current_command`. For pwsh and POSIX shells a helper function `__mcp` is defined once per shell process (one long line, typed the first time). After that every command is a short, readable line:
 
-| Shell | Wrapper (simplified) |
+| Shell | What appears in the pane |
 |---|---|
-| pwsh / powershell | `'__MCP_'+'BEG_id'; try { . ([scriptblock]::Create('<cmd>')) } finally { '__MCP_'+'END_id_'+<code> }` |
-| cmd | `echo __MCP^_BEG_id & <cmd> & call echo __MCP^_END_id_%^errorlevel%` |
-| bash / zsh / sh / wsl | `printf '__MCP_%s_id\n' BEG; eval '<cmd>'; printf '__MCP_%s_id_%s\n' END "$?"` |
-| fish | same as bash with `$status` |
+| pwsh / powershell | `. __mcp 3fa91c02 'Get-ChildItem'` |
+| bash / zsh / sh / wsl | `__mcp 3fa91c02 'ls -la'` |
+| cmd | `echo __MCP^_BEG_id & <cmd> & call echo __MCP^_END_id_%^errorlevel%` (inline, no functions in cmd) |
+| fish | inline `printf … ; eval '<cmd>'; printf … $status` |
 
-Markers are assembled at run time, so the echoed command line never matches — only the shell's output does. Details:
+The helper prints `__MCP_BEG_<id>` before the command and `__MCP_END_<id>_<exit code>` after it. Markers are assembled at run time, so the echoed command line never matches; only the shell's output does. Details:
 
-- **pwsh**: the scriptblock is dot-sourced, so variables and `cd` persist; a syntax error still yields an END marker (exit 1). Exit code = `$LASTEXITCODE` of a native program, else 1 if the command raised an error, else 0.
+- **pwsh**: the helper is dot-sourced, so variables and `cd` persist. A syntax error or `throw` still yields an END marker (exit 1). Exit code = `$LASTEXITCODE` of a native program, else 1 if the command raised an error, else 0.
+- **Ctrl+C (pwsh)**: the pipeline is stopped and its output dropped, so the helper writes the END marker straight to the console with an `_i` suffix, and the result is `status: interrupted` with the exit code.
+- **Ctrl+C (other shells)**: when the shell's prompt comes back without an END marker and the screen is quiet, the result is `status: interrupted` with no exit code.
+- **Busy pane**: while an earlier `run_command` in the pane has not finished, a new one is refused with `pane … is busy with command <id>`. `queue: true` types it anyway, and it runs after the first one.
+- **Lost helper**: if the shell was restarted, or a nested shell does not know `__mcp`, the shell returns to its prompt without a start marker. The helper is then defined again and the command retyped, once.
 - The pane must be at a shell prompt. If something else is in the foreground (`node`, `ping`, `ssh`, …) the call is refused with a hint. Inside `ssh` to a Linux host pass `shell: "posix"`.
 - One line only: join statements with `;` (`&` in cmd).
-- Output longer than `max_lines` (default 500) keeps the tail; if the start scrolled out of tmux history (`history-limit`, 2000 by default) that is reported.
+- Output longer than `max_lines` (default 500) keeps the tail. If the start scrolled out of tmux history (`history-limit`, 2000 by default), the result says so.
+
+### Ctrl+C under psmux
+
+psmux starts a pane's first process (pwsh, cmd) in a new process group, which turns Ctrl+C off for it and for everything it launches. `send-keys C-c`, a raw `0x03` and even `GenerateConsoleCtrlEvent` are then ignored, for native programs and cmdlets alike. Panes whose shell runs under Git Bash (when `SHELL` points to bash) are not affected.
+
+The pwsh helper therefore calls `SetConsoleCtrlHandler(NULL, FALSE)` once, which turns Ctrl+C back on in that pwsh and in everything it starts afterwards. `new_session`, `new_window` and `split_pane` define the helper right away for pwsh panes, so `send_keys keys=["C-c"]` works there before the first `run_command`. In a pwsh pane you created yourself, Ctrl+C starts working after the first `run_command`.
+
+Limitation: a **cmd.exe** pane started directly by psmux cannot be interrupted. To make it interruptible, run cmd from a pwsh pane (`cmd` typed in pwsh), so it inherits the restored handling.
 
 ## Tools
 
@@ -68,6 +81,7 @@ First line of the result is a header: `[pane w:0.0 | mode=last | returned 10/312
 | `command` | — | single command line |
 | `timeout_ms` | `30000` | max 600000; `0` = start and return |
 | `shell` | `auto` | `pwsh` / `cmd` / `posix` / `fish` |
+| `queue` | `false` | type even if an earlier `run_command` in this pane is still running |
 | `max_lines` | `500` | tail of output to return |
 | `unwrap` | `true` | re-join soft-wrapped lines |
 
@@ -77,12 +91,20 @@ Result:
 status: completed
 exit_code: 0
 id: 3fa91c02
-elapsed_ms: 812
+waited_ms: 190
+total_ms: 192
 output (3 lines):
 ...
 ```
 
-`status: running` (timeout hit, command continues) → call `wait_for` with `command_id`.
+| status | meaning |
+|---|---|
+| `completed` | finished, `exit_code` is set |
+| `interrupted` | stopped by Ctrl+C; `exit_code` is set in pwsh, unknown in other shells |
+| `running` | timeout hit and the command continues; call `wait_for` with `command_id` |
+| `not_started` | the shell has not picked the command up yet (still queued), or went back to its prompt without running it |
+
+`waited_ms` counts from the start of this call, `total_ms` from the moment the command was sent.
 
 **`wait_for`** — waits without sending anything. One of:
 
@@ -92,27 +114,28 @@ output (3 lines):
 | `pattern` | JS regex matched per line (`ignore_case`, `new_only` = only output appearing after the call) |
 | `idle_ms` | screen unchanged for that long (can be combined with `pattern`) |
 
-Plus `timeout_ms` (default 30000) and `capture_lines` (screen tail, default 40). Returns `status: matched | idle | timeout | completed`.
+Plus `timeout_ms` (default 30000) and `capture_lines` (screen tail, default 40). Returns `status: matched | idle | timeout`, or the `run_command` statuses for `command_id`. `waited_ms` counts from the start of this call; with `command_id` there is also `total_ms`, counted from the start of the command.
 
-**`send_keys`** — for interactive programs (ssh, REPLs, prompts, TUIs).
+**`send_keys`**: for interactive programs (ssh, REPLs, prompts, TUIs) and Ctrl+C.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `keys` | — | **string** = typed literally; **array** = tmux key names: `["C-c"]`, `["Up","Enter"]`, `["Escape",":wq","Enter"]` |
-| `literal` | string → `true`, array → `false` | override |
-| `enter` | string → `true`, array → `false` | press Enter afterwards |
+| `text` | — | typed literally: `"Enter"` or `"C-c"` here are just characters |
+| `keys` | — | tmux key names pressed after the text: `["C-c"]`, `["Up","Enter"]`, `["Escape"]`, `["C-d"]` (a single string is one key name) |
+| `enter` | `true` if only `text`, `false` if `keys` | press Enter at the end |
 | `wait_pattern` | — | regex to wait for in output that appears **after** sending (snapshot taken before sending, so no race) |
 | `wait_idle_ms` | — | wait for the screen to go quiet |
 | `wait_ms` | `400` | fixed sleep when neither of the above is given (max 60000) |
 | `timeout_ms` | `30000` | bound for the waits |
-| `capture_lines` | `50` | screen tail to return |
+| `capture_lines` | `30` | screen tail to return |
 
-Example — answer a password prompt:
+Example: answering a password prompt, then interrupting:
 
 ```
-send_keys  {target:"w:0.0", keys:"ssh me@host", wait_pattern:"[Pp]assword:"}
-send_keys  {target:"w:0.0", keys:"<password>", wait_pattern:"\\$ $"}
+send_keys   {target:"w:0.0", text:"ssh me@host", wait_pattern:"[Pp]assword:"}
+send_keys   {target:"w:0.0", text:"<password>", wait_pattern:"\\$ $"}
 run_command {target:"w:0.0", command:"uname -a", shell:"posix"}
+send_keys   {target:"w:0.0", keys:["C-c"]}
 ```
 
 ### Creating / destroying

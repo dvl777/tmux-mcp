@@ -64,6 +64,8 @@ export interface PaneInfo {
   command: string; // foreground process, e.g. pwsh, cmd, bash, node, PING
   inMode: boolean; // copy mode etc.
   alternateOn: boolean; // full-screen app (vim, less, htop)
+  paneId: string; // '%3', stable for the pane's lifetime
+  panePid: string; // pid of the pane's first process (changes if respawned)
 }
 
 const INFO_FORMAT = [
@@ -77,6 +79,8 @@ const INFO_FORMAT = [
   "#{pane_current_command}",
   "#{pane_in_mode}",
   "#{alternate_on}",
+  "#{pane_id}",
+  "#{pane_pid}",
 ].join("\t");
 
 export async function paneInfo(target: string): Promise<PaneInfo> {
@@ -97,6 +101,8 @@ export async function paneInfo(target: string): Promise<PaneInfo> {
     command: f[7] ?? "",
     inMode: f[8] === "1",
     alternateOn: f[9] === "1",
+    paneId: f[10] ?? "",
+    panePid: f[11] ?? "",
   };
 }
 
@@ -175,8 +181,26 @@ export async function sendLiteral(target: string, textToType: string): Promise<v
   await tmuxRaw("send-keys", "-t", target, "-l", "--", textToType);
 }
 
-/** Press keys given in tmux key notation ('Enter', 'C-c', 'Up', 'Escape', 'F5', ...). */
+/**
+ * Press keys given in tmux key notation ('Enter', 'C-c', 'Up', 'Escape', 'F5', ...).
+ *
+ * C-c is sent as a raw ETX byte instead of the key name. In psmux the C-c key
+ * stops native programs at best, never PowerShell cmdlets (Start-Sleep,
+ * loops); a raw 0x03 through ConPTY interrupts both, provided Ctrl+C handling
+ * is enabled in the pane (see the pwsh helper in shells.ts). Real tmux sends
+ * 0x03 for C-c anyway, so this is equivalent there.
+ */
 export async function sendKeyNames(target: string, keys: string[]): Promise<void> {
-  if (!keys.length) return;
-  await tmuxRaw("send-keys", "-t", target, ...keys);
+  let batch: string[] = [];
+  const flush = async () => {
+    if (batch.length) await tmuxRaw("send-keys", "-t", target, ...batch);
+    batch = [];
+  };
+  for (const k of keys) {
+    if (/^(C-c|\^c)$/i.test(k)) {
+      await flush();
+      await tmuxRaw("send-keys", "-t", target, "-l", "\x03");
+    } else batch.push(k);
+  }
+  await flush();
 }

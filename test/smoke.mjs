@@ -68,29 +68,63 @@ try {
     out = await call("capture_pane", { target: P, mode: "last", lines: 10 });
     check("capture_pane returns exactly N lines", out.split("\n").length === 11, out);
 
-    out = await call("send_keys", { target: P, keys: "Enter", enter: false });
+    out = await call("send_keys", { target: P, text: "Enter", enter: false });
     out = await call("capture_pane", { target: P, mode: "last", lines: 1 });
     // (PSReadLine may draw a grey history prediction after the typed text)
-    check("string keys typed literally", /> Enter/.test(out), out);
+    check("text is typed literally", /> Enter/.test(out), out);
     await call("send_keys", { target: P, keys: ["C-c"] });
 
     out = await call("send_keys", {
       target: P,
-      keys: "$n = Read-Host 'Your name'; \"Hello $n\"",
+      text: "$n = Read-Host 'Your name'; \"Hello $n\"",
       wait_pattern: "Your name",
       timeout_ms: 10000,
     });
     check("send_keys wait_pattern", /status: matched/.test(out), out);
-    out = await call("send_keys", { target: P, keys: "Bob", wait_pattern: "^Hello Bob$", timeout_ms: 10000 });
+    out = await call("send_keys", { target: P, text: "Bob", wait_pattern: "^Hello Bob$", timeout_ms: 10000 });
     check("answer prompt, wait for reply", /status: matched/.test(out), out);
 
     out = await call("wait_for", { target: P, idle_ms: 500, timeout_ms: 5000 });
     check("wait_for idle", /status: idle/.test(out), out);
 
-    await call("send_keys", { target: P, keys: "ping -n 10 127.0.0.1", wait_ms: 700 });
+    await call("send_keys", { target: P, text: "ping -n 10 127.0.0.1", wait_ms: 700 });
     out = await call("run_command", { target: P, command: "echo hi" });
     check("refuses when pane is busy", /not a recognised shell/.test(out), out);
     await call("send_keys", { target: P, keys: ["C-c"] });
+    await call("wait_for", { target: P, idle_ms: 800, timeout_ms: 5000 });
+
+    // --- feedback round 2 ---
+    out = await call("run_command", { target: P, command: "Get-Process -Id $PID | Select-Object Id, ProcessName" });
+    check("implicit table output stays before END marker", /ProcessName/.test(outputOf(out)) && /pwsh/.test(outputOf(out)), out);
+
+    out = await call("run_command", { target: P, command: "'short'" });
+    const ms = Number(field(out, "total_ms"));
+    console.log(`     (trivial command: total_ms=${ms})`);
+    check("trivial command is fast (< 1500 ms)", ms < 1500, out);
+    out = await call("capture_pane", { target: P, mode: "last", lines: 6 });
+    const echo = out.split("\n").find((l) => l.includes("__mcp") && l.includes("'short'"));
+    check("echoed command line is short", !!echo && echo.length < 80, out);
+
+    out = await call("run_command", { target: P, command: "Start-Sleep 20; 'not reached'", timeout_ms: 1000 });
+    const sid = field(out, "id");
+    check("long command -> running", field(out, "status") === "running", out);
+    out = await call("run_command", { target: P, command: "'second'" });
+    check("busy pane refused with id", out.includes(`busy with command ${sid}`), out);
+    out = await call("send_keys", { target: P, keys: ["C-c"] });
+    out = await call("wait_for", { target: P, command_id: sid, timeout_ms: 8000 });
+    check("pwsh Ctrl+C -> interrupted (with marker)", field(out, "status") === "interrupted" && field(out, "exit_code") !== undefined && Number(field(out, "waited_ms")) < Number(field(out, "total_ms")), out);
+    out = await call("run_command", { target: P, command: "'after interrupt'" });
+    check("pane usable after interrupt", outputOf(out).trim() === "after interrupt", out);
+
+    out = await call("run_command", { target: P, command: "Start-Sleep 2; 'first'", timeout_ms: 0 });
+    out = await call("run_command", { target: P, command: "'queued'", queue: true, timeout_ms: 10000 });
+    check("queue=true runs after the busy command", field(out, "status") === "completed" && outputOf(out).trim() === "queued", out);
+
+    // nested pwsh: same pane, helper not defined in the inner shell -> auto re-define
+    await call("send_keys", { target: P, text: "pwsh -NoLogo -NoProfile", wait_idle_ms: 1500, timeout_ms: 15000 });
+    out = await call("run_command", { target: P, command: "'inner'" });
+    check("helper re-defined in nested shell", field(out, "status") === "completed" && outputOf(out).trim() === "inner", out);
+    await call("send_keys", { target: P, text: "exit", wait_idle_ms: 800 });
 
     out = await call("new_window", { session: S, name: "c", command: "cmd.exe", wait_ready: true });
     out = await call("run_command", { target: `${S}:c`, command: "dir nonexist_zz" });
@@ -104,6 +138,13 @@ try {
   check("bash: quoting + exit code", field(out, "exit_code") === "1" && outputOf(out).trim() === "it's", out);
   out = await call("run_command", { target: `${S}:b`, command: "pwd" });
   check("bash: cd persists", /^(\/|[A-Z]:\/)$/.test(outputOf(out).trim()), out);
+  out = await call("run_command", { target: `${S}:b`, command: "for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; done", timeout_ms: 1000 });
+  const bid = field(out, "id");
+  await call("send_keys", { target: `${S}:b`, keys: ["C-c"] });
+  out = await call("wait_for", { target: `${S}:b`, command_id: bid, timeout_ms: 8000 });
+  check("bash: Ctrl+C -> interrupted (prompt fallback)", field(out, "status") === "interrupted", out);
+  out = await call("run_command", { target: `${S}:b`, command: "echo after" });
+  check("bash: usable after interrupt", outputOf(out).trim() === "after", out);
 
   out = await call("list_panes", { target: S });
   check("list_panes has targets", out.includes(`"target": "${S}:0.0"`), out);

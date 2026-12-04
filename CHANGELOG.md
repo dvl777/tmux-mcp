@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0
+
+- fix: Ctrl+C under psmux. Panes start in a new process group with Ctrl+C disabled, so nothing could interrupt a command. The pwsh helper re-enables it (`SetConsoleCtrlHandler(NULL, FALSE)`), new pwsh panes get the helper at creation, and `C-c` is sent as a raw `0x03`
+- fix: an interrupted pwsh command no longer hangs as `running`. The END marker goes straight to the console with an `_i` flag → `status: interrupted`. Other shells: prompt back without a marker → `interrupted`
+- fix: `run_command` refuses a pane busy with an unfinished command (`pane busy with <id>`); `queue: true` to type it anyway
+- feat: short command lines. A `__mcp` helper is defined once per pwsh / POSIX shell, and each command is then `. __mcp <id> '<cmd>'`. Trivial commands take ~0.2 s instead of 0.7–2.8 s
+- feat: the helper is defined again automatically when the shell lost it (restart, nested shell)
+- breaking: `send_keys` uses `text` (typed literally) and `keys` (key names) instead of a string/array `keys` plus `literal`; default `capture_lines` is 30
+- feat: `waited_ms` (this call) and `total_ms` (since the command started) replace `elapsed_ms`
+
 ## 0.5.0 (psmux fork)
 
 - feat: `run_command` — marker-wrapped execution (pwsh / cmd / posix / fish), polls until done, returns output + exit code; `status: running` + id on timeout

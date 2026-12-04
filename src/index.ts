@@ -17,7 +17,7 @@ import {
   unwrapLines,
   validateTarget,
 } from "./tmux.js";
-import { detectShell, scanCommand, SHELL_KINDS, wrapCommand, type ShellKind } from "./shells.js";
+import { commandLine, detectShell, helperDefinition, scanCommand, SHELL_KINDS, type ShellKind } from "./shells.js";
 import { POLL_MS, takeBaseline, waitReady, waitScreen } from "./wait.js";
 
 // The single-file bundle (npm run bundle) has no package.json next to it, so
@@ -72,7 +72,8 @@ const targetDesc =
 const usage = [
   "tmux-mcp drives tmux / psmux panes.",
   "To run a shell command and get its output and exit code, use run_command: it waits for the command to finish and returns only that command's output.",
-  "For interactive programs (ssh, REPLs, password prompts, TUIs) use send_keys, optionally with wait_pattern / wait_idle_ms, or follow up with wait_for.",
+  "For interactive programs (ssh, REPLs, password prompts, TUIs) use send_keys — `text` is typed literally, `keys` is an array of key names such as ['C-c'] — optionally with wait_pattern / wait_idle_ms, or follow up with wait_for.",
+  "To interrupt a command: send_keys keys=['C-c']; a waiting run_command / wait_for then reports status 'interrupted'.",
   "capture_pane reads the screen or scrollback.",
   "Pick sessions, windows and panes yourself from list_* output; ask the user only when the choice is genuinely ambiguous.",
 ];
@@ -216,15 +217,54 @@ server.registerTool(
 
 interface CommandRecord {
   target: string;
+  paneId: string;
   command: string;
   shell: ShellKind;
   startedAt: number;
+  /** Last non-empty screen line before the command was typed (the prompt). */
+  prompt: string;
+  /** Key in helpersDefined if this command relies on the __mcp helper. */
+  helperKey: string | null;
+  retried: boolean;
 }
 const commands = new Map<string, CommandRecord>();
+/** paneId -> id of the run_command that has not finished there yet. */
+const busyPanes = new Map<string, string>();
+/** `${paneId}|${panePid}|${shell}` for shells that already have __mcp defined. */
+const helpersDefined = new Set<string>();
+
+/** How long the screen must stay unchanged before a returned prompt counts. */
+const SETTLE_MS = 1000;
 
 function remember(id: string, rec: CommandRecord) {
   commands.set(id, rec);
   if (commands.size > 200) commands.delete(commands.keys().next().value!);
+}
+
+function release(id: string) {
+  const rec = commands.get(id);
+  if (rec && busyPanes.get(rec.paneId) === id) busyPanes.delete(rec.paneId);
+}
+
+/**
+ * The shell is back at the prompt it showed before the command, and the
+ * command line we typed is on screen: the shell consumed our input and
+ * finished with it, even though no END marker was printed.
+ */
+function backAtPrompt(lines: string[], id: string, rec: CommandRecord): boolean {
+  if (!rec.prompt.trim() || !lines.length) return false;
+  if (lines[lines.length - 1].trimEnd() !== rec.prompt.trimEnd()) return false;
+  return lines.some((l) => l.includes(id) && !l.trimStart().startsWith("__MCP_"));
+}
+
+async function typeCommand(target: string, kind: ShellKind, id: string, command: string, helperKey: string | null) {
+  if (helperKey && !helpersDefined.has(helperKey)) {
+    await sendLiteral(target, helperDefinition(kind)!);
+    await sendKeyNames(target, ["Enter"]);
+    helpersDefined.add(helperKey);
+  }
+  await sendLiteral(target, commandLine(kind, id, command));
+  await sendKeyNames(target, ["Enter"]);
 }
 
 interface PollOpts {
@@ -237,16 +277,57 @@ interface PollOpts {
 
 async function pollCommand(o: PollOpts): Promise<string> {
   const rec = commands.get(o.id);
-  const start = Date.now();
+  const callStart = Date.now();
+  let lastSig = "";
+  let lastChange = callStart;
   let scan = scanCommand([], o.id);
+  let status: "completed" | "interrupted" | "running" | "not_started";
   let width = 0;
+  const notes: string[] = [];
+
   for (;;) {
     const [lines, info] = await Promise.all([captureLines(o.target, "all"), paneInfo(o.target)]);
     width = info.width;
     scan = scanCommand(lines, o.id);
-    if (scan.state === "done" || Date.now() - start >= o.timeoutMs) break;
+    if (scan.state === "done") {
+      status = scan.interrupted ? "interrupted" : "completed";
+      if (scan.interrupted) notes.push("interrupted (Ctrl+C); exit_code is what the shell reported at that moment.");
+      break;
+    }
+    const now = Date.now();
+    const sig = lines.slice(-Math.max(info.height, 1) - 1).join("\n");
+    if (sig !== lastSig) {
+      lastSig = sig;
+      lastChange = now;
+    }
+    if (rec && now - lastChange >= SETTLE_MS && detectShell(info.command) && backAtPrompt(lines, o.id, rec)) {
+      if (scan.state === "running") {
+        status = "interrupted";
+        notes.push("the prompt came back without an end marker (Ctrl+C, or the shell aborted the line); exit code unknown.");
+        break;
+      }
+      if (rec.helperKey && !rec.retried) {
+        // The shell never ran the helper: it was restarted, or this is a
+        // nested shell where __mcp is not defined. Define it and type again.
+        helpersDefined.delete(rec.helperKey);
+        rec.retried = true;
+        await typeCommand(rec.target, rec.shell, o.id, rec.command, rec.helperKey);
+        lastSig = "";
+        continue;
+      }
+      status = "not_started";
+      notes.push("the shell returned to its prompt without running the command (see capture_pane for the error).");
+      break;
+    }
+    if (now - callStart >= o.timeoutMs) {
+      status = scan.state === "running" ? "running" : "not_started";
+      break;
+    }
     await sleep(POLL_MS);
   }
+
+  const finished = status !== "running" && !(status === "not_started" && notes.length === 0);
+  if (finished) release(o.id);
 
   let out = scan.output;
   if (o.unwrap) out = unwrapLines(out, width);
@@ -255,24 +336,18 @@ async function pollCommand(o: PollOpts): Promise<string> {
   const omitted = Math.max(0, total - o.maxLines);
   if (omitted) out = out.slice(-o.maxLines);
 
-  const head: string[] = [];
-  const elapsed = rec ? Date.now() - rec.startedAt : Date.now() - start;
-  if (scan.state === "done") {
-    head.push(`status: completed`, `exit_code: ${scan.exitCode}`);
-  } else if (scan.state === "running") {
-    head.push(
-      `status: running`,
-      `note: still running after the timeout. Call wait_for with command_id='${o.id}' to keep waiting, or send_keys ['C-c'] to interrupt.`
-    );
-  } else {
-    head.push(
-      `status: not_started`,
-      `note: the shell has not printed the start marker yet (pane busy, or input still queued). Call wait_for with command_id='${o.id}', or inspect with capture_pane.`
-    );
+  const head = [`status: ${status}`];
+  if (status === "completed" || (status === "interrupted" && scan.exitCode !== null)) head.push(`exit_code: ${scan.exitCode}`);
+  head.push(`id: ${o.id}`, `waited_ms: ${Date.now() - callStart}`);
+  if (rec) head.push(`total_ms: ${Date.now() - rec.startedAt}`);
+  if (status === "running") {
+    notes.push(`still running. Call wait_for with command_id='${o.id}' to keep waiting, or send_keys keys=['C-c'] to interrupt.`);
+  } else if (status === "not_started" && !finished) {
+    notes.push(`the shell has not started the command yet (input still queued). Call wait_for with command_id='${o.id}', or inspect with capture_pane.`);
   }
-  head.push(`id: ${o.id}`, `elapsed_ms: ${elapsed}`);
-  if (scan.startLost) head.push("note: the start of the output scrolled out of tmux history; only the tail is available.");
-  if (omitted) head.push(`note: ${omitted} earlier output lines omitted (raise max_lines or use capture_pane mode 'all').`);
+  if (scan.startLost) notes.push("the start of the output scrolled out of tmux history; only the tail is available.");
+  if (omitted) notes.push(`${omitted} earlier output lines omitted (raise max_lines or use capture_pane mode 'all').`);
+  for (const n of notes) head.push(`note: ${n}`);
   head.push(`output (${total} lines):`);
   return `${head.join("\n")}\n${out.join("\n")}`;
 }
@@ -281,7 +356,7 @@ server.registerTool(
   "run_command",
   {
     description:
-      "Run a shell command in a pane and wait for it to finish. Returns only this command's output (between start/end markers) and its exit code — no fixed sleeps, no guessing. Works with pwsh/powershell, cmd, bash/zsh/sh (incl. wsl) and fish; the shell is detected from the pane's foreground process. The pane must be sitting at a shell prompt. If the timeout expires the command keeps running and status 'running' is returned with an id for wait_for. Variables and cd persist in the session. One line only: join multiple statements with ';' (or '&' in cmd). For interactive programs use send_keys + wait_for instead.",
+      "Run a shell command in a pane and wait for it to finish. Returns only this command's output and its exit code — no fixed sleeps. Works with pwsh/powershell, cmd, bash/zsh/sh (incl. wsl) and fish; the shell is detected from the pane's foreground process. The pane must be at a shell prompt; a pane still running an earlier run_command is refused (pane busy) unless queue=true. If the timeout expires the command keeps running and status 'running' is returned with an id for wait_for. Statuses: completed, interrupted (Ctrl+C), running, not_started. Variables and cd persist in the session. One line only: join statements with ';' (or '&' in cmd). For interactive programs use send_keys + wait_for instead.",
     inputSchema: {
       target: z.string().describe(targetDesc),
       command: z.string().min(1).describe("Command line to run (single line)"),
@@ -294,12 +369,16 @@ server.registerTool(
         .describe(
           "Shell syntax for the wrapper (default: auto from the pane's foreground process). Set it when auto-detection cannot know, e.g. shell='posix' inside ssh to a Linux host."
         ),
+      queue: z
+        .boolean()
+        .optional()
+        .describe("Type the command even if an earlier run_command in this pane has not finished; it runs after that one (default: false = refuse)"),
       max_lines: z.number().int().min(1).max(20000).optional().describe("Return at most the last N output lines (default: 500)"),
       unwrap: z.boolean().optional().describe("Re-join lines soft-wrapped at the pane width (default: true)"),
     },
     annotations: { destructiveHint: true, openWorldHint: true },
   },
-  ({ target, command, timeout_ms = 30000, shell = "auto", max_lines = 500, unwrap = true }) =>
+  ({ target, command, timeout_ms = 30000, shell = "auto", queue = false, max_lines = 500, unwrap = true }) =>
     run(async () => {
       validateTarget(target, "target");
       if (/[\r\n]/.test(command)) {
@@ -307,6 +386,23 @@ server.registerTool(
       }
       let info = await paneInfo(target);
       if (info.inMode) throw new Error(`pane ${info.target} is in copy mode — press q / Escape via send_keys first`);
+
+      const busyId = busyPanes.get(info.paneId);
+      if (busyId && !queue) {
+        const prev = commands.get(busyId);
+        const lines = await captureLines(info.target, "all");
+        const s = scanCommand(lines, busyId);
+        if (s.state === "done" || !prev || (detectShell(info.command) && backAtPrompt(lines, busyId, prev))) {
+          release(busyId);
+        } else {
+          const secs = Math.round((Date.now() - prev.startedAt) / 1000);
+          throw new Error(
+            `pane ${info.target} is busy with command ${busyId} (started ${secs}s ago: ${JSON.stringify(prev.command)}). ` +
+              `Wait for it (wait_for command_id='${busyId}'), interrupt it (send_keys keys=['C-c']), or pass queue=true to run after it.`
+          );
+        }
+      }
+
       let kind: ShellKind | null = shell === "auto" ? detectShell(info.command) : shell;
       // Prompts often run short helpers (Git Bash runs `git` for __git_ps1,
       // oh-my-posh etc.), so give a just-finished command a moment to settle.
@@ -318,14 +414,35 @@ server.registerTool(
       if (!kind) {
         throw new Error(
           `pane ${info.target} is running '${info.command}', not a recognised shell. ` +
-            `If a command is still running, wait for it (wait_for idle_ms) or interrupt it (send_keys ['C-c']). ` +
+            `If a command is still running, wait for it (wait_for idle_ms) or interrupt it (send_keys keys=['C-c']). ` +
             `If '${info.command}' is itself a shell (e.g. ssh to a Linux host), pass shell='posix' (or pwsh/cmd/fish).`
         );
       }
+
+      // run_command returns as soon as the END marker shows up; the next prompt
+      // may still be on its way (Git Bash runs git first). Wait for it, so the
+      // prompt remembered for interrupt detection is the real one.
+      let screen = await captureLines(info.target, "visible");
+      for (const until = Date.now() + 2000; Date.now() < until; ) {
+        const last = screen.length ? screen[screen.length - 1].trim() : "";
+        if (last && !last.startsWith("__MCP_")) break;
+        await sleep(100);
+        screen = await captureLines(info.target, "visible");
+      }
       const id = randomBytes(4).toString("hex");
-      remember(id, { target: info.target, command, shell: kind, startedAt: Date.now() });
-      await sendLiteral(info.target, wrapCommand(kind, id, command));
-      await sendKeyNames(info.target, ["Enter"]);
+      const helperKey = helperDefinition(kind) ? `${info.paneId}|${info.panePid}|${kind}` : null;
+      remember(id, {
+        target: info.target,
+        paneId: info.paneId,
+        command,
+        shell: kind,
+        startedAt: Date.now(),
+        prompt: screen.length ? screen[screen.length - 1] : "",
+        helperKey,
+        retried: false,
+      });
+      busyPanes.set(info.paneId, id);
+      await typeCommand(info.target, kind, id, command, helperKey);
       return pollCommand({ target: info.target, id, timeoutMs: timeout_ms, maxLines: max_lines, unwrap });
     })
 );
@@ -334,7 +451,7 @@ server.registerTool(
   "wait_for",
   {
     description:
-      "Wait on a pane without sending anything. Give one of: command_id (from run_command: wait until it finishes and return its output and exit code), pattern (JS regex, matched per line, e.g. 'password:\\s*$' or '^>>> '), or idle_ms (screen unchanged for that long). pattern and idle_ms may be combined: whichever happens first. Returns status matched / idle / timeout / completed plus the screen tail.",
+      "Wait on a pane without sending anything. Give one of: command_id (from run_command: wait until it finishes and return its output and exit code), pattern (JS regex, matched per line, e.g. 'password:\\s*$' or '^>>> '), or idle_ms (screen unchanged for that long). pattern and idle_ms may be combined: whichever happens first. Returns status matched / idle / timeout (or the run_command statuses for command_id) plus the screen tail. waited_ms counts from this call; total_ms (command_id only) from the start of the command.",
     inputSchema: {
       target: z.string().describe(targetDesc),
       command_id: z.string().optional().describe("Id returned by run_command"),
@@ -379,7 +496,7 @@ async function tail(target: string, n: number): Promise<string[]> {
 }
 
 function formatWait(r: Awaited<ReturnType<typeof waitScreen>>, screen: string[]): string {
-  const head = [`status: ${r.status}`, `elapsed_ms: ${r.elapsedMs}`];
+  const head = [`status: ${r.status}`, `waited_ms: ${r.elapsedMs}`];
   if (r.matchLine !== undefined) head.push(`match: ${JSON.stringify(r.match)}`, `match_line: ${r.matchLine}`);
   if (screen.length) head.push(`screen (last ${screen.length} lines):`, ...screen);
   return head.join("\n");
@@ -389,32 +506,29 @@ server.registerTool(
   "send_keys",
   {
     description:
-      "Send input to a pane (interactive programs, REPLs, prompts, TUIs, Ctrl-C). For plain shell commands prefer run_command, which waits for completion and returns the exit code. keys as a string is typed literally (so 'Enter' or 'Up' are typed as text) and, with enter=true, followed by Enter. keys as an array is pressed as tmux key names: ['C-c'], ['Up','Enter'], ['Escape',':wq','Enter'] (array + literal=true types each element as text). After sending, waits for wait_pattern (only output that appears after sending counts) or for the screen to go quiet (wait_idle_ms), else sleeps wait_ms; then returns the screen tail. WARNING: executes arbitrary input in your shell.",
+      "Send input to a pane: interactive programs, REPLs, password prompts, TUIs, Ctrl-C. For plain shell commands prefer run_command (waits for completion, returns the exit code). Two separate parameters: `text` is typed literally (so 'Enter' or 'C-c' in text are just characters); `keys` are tmux key names pressed after the text: ['C-c'], ['Up','Enter'], ['Escape'], ['Tab'], ['C-d'], ['F5'], ['BSpace']. Enter is pressed after `text` unless enter=false or `keys` is given. After sending, waits for wait_pattern (only output that appears after sending counts) or for the screen to go quiet (wait_idle_ms), else sleeps wait_ms; then returns the screen tail. WARNING: executes arbitrary input in your shell.",
     inputSchema: {
       target: z.string().describe(targetDesc),
+      text: z.string().optional().describe("Text to type literally"),
       keys: z
-        .union([z.string(), z.array(z.string()).min(1)])
-        .describe("Text to type (string) or tmux key names (array): 'C-c', 'Enter', 'Escape', 'Up', 'Tab', 'F5', 'BSpace', ..."),
-      literal: z
-        .boolean()
+        .union([z.array(z.string()).min(1), z.string()])
         .optional()
-        .describe("Type as text (true) or interpret as key names (false). Default: true for a string, false for an array"),
-      enter: z.boolean().optional().describe("Press Enter after the keys (default: true for a string, false for an array)"),
+        .describe("tmux key names to press after the text, e.g. ['C-c'] or ['Up','Enter']. A single string is one key name."),
+      enter: z.boolean().optional().describe("Press Enter at the end (default: true when only text is given, false when keys are given)"),
       wait_ms: z.number().int().min(0).max(60000).optional().describe("Fixed wait before capturing when no wait_pattern / wait_idle_ms is given (default: 400)"),
       wait_pattern: z.string().optional().describe("JS regex to wait for in new output, e.g. '[Pp]assword:' or '\\$ $'"),
       wait_idle_ms: z.number().int().min(100).max(600000).optional().describe("Return once the screen has been quiet this long"),
       timeout_ms: z.number().int().min(0).max(600000).optional().describe("Upper bound for wait_pattern / wait_idle_ms (default: 30000)"),
-      capture_lines: z.number().int().min(0).max(5000).optional().describe("Screen tail lines to return (default: 50)"),
+      capture_lines: z.number().int().min(0).max(5000).optional().describe("Screen tail lines to return (default: 30)"),
     },
     annotations: { destructiveHint: true, openWorldHint: true },
   },
-  ({ target, keys, literal, enter, wait_ms = 400, wait_pattern, wait_idle_ms, timeout_ms = 30000, capture_lines = 50 }) =>
+  ({ target, text: typed, keys, enter, wait_ms = 400, wait_pattern, wait_idle_ms, timeout_ms = 30000, capture_lines = 30 }) =>
     run(async () => {
       validateTarget(target, "target");
-      const isArray = Array.isArray(keys);
-      const list = isArray ? keys : [keys];
-      const asText = literal ?? !isArray;
-      const pressEnter = enter ?? !isArray;
+      const keyList = keys === undefined ? [] : Array.isArray(keys) ? keys : [keys];
+      if (typed === undefined && !keyList.length) throw new Error("give text and/or keys");
+      const pressEnter = enter ?? (typed !== undefined && !keyList.length);
 
       let re: RegExp | undefined;
       if (wait_pattern) {
@@ -423,9 +537,8 @@ server.registerTool(
       }
       const baseline = re ? await takeBaseline(target) : undefined;
 
-      if (asText) for (const k of list) await sendLiteral(target, k);
-      else await sendKeyNames(target, list);
-      if (pressEnter) await sendKeyNames(target, ["Enter"]);
+      if (typed !== undefined) await sendLiteral(target, typed);
+      await sendKeyNames(target, pressEnter ? [...keyList, "Enter"] : keyList);
 
       let waitInfo = "";
       if (re || wait_idle_ms !== undefined) {
@@ -435,7 +548,7 @@ server.registerTool(
         await sleep(wait_ms);
       }
       const screen = await tail(target, capture_lines);
-      return `Keys sent to ${target}.\n${waitInfo}\nPane output (last ${screen.length} lines):\n${screen.join("\n")}`;
+      return `Sent to ${target}.\n${waitInfo}\nPane output (last ${screen.length} lines):\n${screen.join("\n")}`;
     })
 );
 
@@ -450,7 +563,21 @@ const waitReadyDesc =
 async function finishCreate(paneTarget: string, waitReadyFlag: boolean | undefined, command: string | undefined) {
   const shouldWait = waitReadyFlag ?? !command;
   if (!shouldWait) return "";
-  return (await waitReady(paneTarget)) ? " Shell is ready." : " (shell did not settle within 15 s — check with capture_pane)";
+  if (!(await waitReady(paneTarget))) return " (shell did not settle within 15 s — check with capture_pane)";
+  // Define the pwsh helper right away: it also re-enables Ctrl+C, so
+  // send_keys ['C-c'] works in this pane even before the first run_command.
+  const info = await paneInfo(paneTarget);
+  const kind = detectShell(info.command);
+  if (kind === "pwsh") {
+    const key = `${info.paneId}|${info.panePid}|${kind}`;
+    if (!helpersDefined.has(key)) {
+      await sendLiteral(info.target, helperDefinition(kind)!);
+      await sendKeyNames(info.target, ["Enter"]);
+      helpersDefined.add(key);
+      await waitScreen({ target: info.target, idleMs: 500, timeoutMs: 10000 });
+    }
+  }
+  return " Shell is ready.";
 }
 
 server.registerTool(
