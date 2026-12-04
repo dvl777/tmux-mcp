@@ -1,17 +1,20 @@
 // End-to-end smoke test against a real tmux/psmux: `npm run build && npm test`.
 // Creates a throwaway session 'mcp-smoke', exercises the tools over stdio MCP,
-// then kills the session.
+// then kills the session. Test another server file (e.g. the bundle):
+//   node test/smoke.mjs dist/tmux-mcp.mjs
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { fileURLToPath } from "url";
-import { dirname, join } from "path";
+import { dirname, join, resolve } from "path";
 
 const here = dirname(fileURLToPath(import.meta.url));
+const serverFile = process.argv[2] ? resolve(process.argv[2]) : join(here, "..", "dist", "index.js");
 const S = "mcp-smoke";
 const isWin = process.platform === "win32";
 
 const client = new Client({ name: "smoke", version: "0" });
-await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(here, "..", "dist", "index.js")] }));
+await client.connect(new StdioClientTransport({ command: process.execPath, args: [serverFile] }));
+console.log(`server: ${serverFile} (${client.getServerVersion()?.name} ${client.getServerVersion()?.version})`);
 
 let failed = 0;
 async function call(name, args = {}) {

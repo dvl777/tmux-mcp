@@ -25,7 +25,9 @@
     "dev": "tsc --watch",
     "start": "node dist/index.js",
     "prepare": "npm run build",
-    "test": "node test/smoke.mjs"
+    "test": "node test/smoke.mjs",
+    "bundle": "node scripts/bundle.mjs",
+    "bundle:min": "node scripts/bundle.mjs --minify"
   },
   "keywords": [
     "mcp",
@@ -41,6 +43,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.8.0"
   },
   "engines": {

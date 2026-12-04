@@ -145,6 +145,16 @@ npm install          # also builds via "prepare"
 npm test             # end-to-end smoke test against your psmux
 ```
 
+### Optional: single-file build
+
+```powershell
+npm run bundle       # dist\tmux-mcp.mjs  (~740 KB, readable)
+npm run bundle:min   # dist\tmux-mcp.mjs  (~350 KB, minified)
+node test/smoke.mjs dist/tmux-mcp.mjs   # test the bundle
+```
+
+The bundle includes the MCP SDK and zod. Copy it anywhere and run it with `node tmux-mcp.mjs`, without `node_modules` (Node.js 18+).
+
 ### Claude Code
 
 ```powershell

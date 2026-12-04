@@ -20,8 +20,13 @@ import {
 import { detectShell, scanCommand, SHELL_KINDS, wrapCommand, type ShellKind } from "./shells.js";
 import { POLL_MS, takeBaseline, waitReady, waitScreen } from "./wait.js";
 
-const require = createRequire(import.meta.url);
-const { version } = require("../package.json") as { version: string };
+// The single-file bundle (npm run bundle) has no package.json next to it, so
+// esbuild injects the version; the tsc build reads it at run time.
+declare const __TMUX_MCP_VERSION__: string | undefined;
+const version: string =
+  typeof __TMUX_MCP_VERSION__ === "string"
+    ? __TMUX_MCP_VERSION__
+    : (createRequire(import.meta.url)("../package.json") as { version: string }).version;
 
 const DEFAULT_SESSION = process.env.TMUX_MCP_DEFAULT_SESSION ?? null;
 const ALWAYS_USE_TMUX = process.env.TMUX_MCP_ALWAYS_USE === "true";

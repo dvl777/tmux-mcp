@@ -12,6 +12,7 @@
 - feat: `TMUX_MCP_BIN`, auto-fallback to `psmux`, `windowsHide` on all calls
 - refactor: split into `tmux.ts`, `shells.ts`, `wait.ts`; tools use `registerTool` with annotations
 - test: `npm test` end-to-end smoke test against a real tmux/psmux
+- build: optional single-file bundle `npm run bundle` / `bundle:min` → `dist/tmux-mcp.mjs` (esbuild, no node_modules needed)
 
 ## 0.3.3
 
