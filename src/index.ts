@@ -242,6 +242,8 @@ interface CommandRecord {
   retried: boolean;
   /** Echoes of our line on screen when it was retyped; a verdict waits for a newer one. */
   echoesAtRetry: number;
+  /** The cleared-input note was already returned (by run_command or an earlier wait_for). */
+  clearedNoted: boolean;
   /** Ctrl+C was sent before the command ever started. */
   cancelled: boolean;
   /** Typed behind an unfinished command (queue=true). */
@@ -441,8 +443,9 @@ async function pollCommand(o: PollOpts): Promise<string> {
   if (status === "completed" || (status === "interrupted" && scan.exitCode !== null)) head.push(`exit_code: ${scan.exitCode}`);
   head.push(`id: ${o.id}`, `waited_ms: ${Date.now() - callStart}`);
   if (rec) head.push(`total_ms: ${Date.now() - rec.startedAt}`);
-  if (rec) {
+  if (rec && !rec.clearedNoted) {
     const cleared = clearedInput(lines, o.id, rec);
+    if (cleared) rec.clearedNoted = true;
     if (cleared) notes.push(`cleared half-typed input from the prompt before running: ${JSON.stringify(cleared)}`);
   }
   if (status === "running") {
@@ -483,7 +486,7 @@ server.registerTool(
       force: z
         .boolean()
         .optional()
-        .describe("Type even if the cursor line looks like a program asking for input ('Question:', '[y/N]') rather than a shell prompt (default: false = refuse)"),
+        .describe("Type even if the cursor line looks like a program asking for input ('Question:', '[y/N]') rather than a shell prompt (default: false = refuse). WARNING: if a program really is waiting, it receives the command line as its answer, which can confirm a y/n or delete question; the command is then retyped at the shell prompt. Prefer answering with send_keys or cancelling with keys=['C-c']"),
       max_lines: z.number().int().min(1).max(20000).optional().describe("Return at most the last N output lines (default: 500)"),
       unwrap: z.boolean().optional().describe("Re-join lines soft-wrapped at the pane width (default: true)"),
     },
@@ -543,7 +546,8 @@ server.registerTool(
       if (!force && !queued && cursorLine.trim() && !isShellPromptLine(cursorLine, info.paneId, kind) && looksLikeInputRequest(cursorLine)) {
         throw new Error(
           `pane ${info.target} is not at a shell prompt: the cursor line is ${JSON.stringify(cursorLine.trimEnd())}, so a program seems to be waiting for input. ` +
-            `Answer it with send_keys {text: ...}, cancel it with send_keys keys=['C-c'], or pass force=true if this really is your shell's prompt.`
+            `Answer it with send_keys {text: ...}, cancel it with send_keys keys=['C-c'], or pass force=true if this really is your shell's prompt. ` +
+            `With force, a program that really is waiting receives the command line as its answer (dangerous for y/n or delete questions).`
         );
       }
       const id = randomBytes(4).toString("hex");
@@ -558,6 +562,7 @@ server.registerTool(
         helperKey,
         retried: false,
         echoesAtRetry: 0,
+        clearedNoted: false,
         cancelled: false,
         queued,
       });

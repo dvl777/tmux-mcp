@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.4
+
+- docs: the `force` description, and the refusal message that suggests `force`, warn that a program which really is waiting receives the command line as its answer (risky with y/n or delete questions)
+- fix: the "cleared half-typed input" note is reported once; `wait_for` on the same command no longer repeats it
+- docs: Git Bash under ConPTY may not abort a loop or `a; b` on Ctrl+C (only the program in front stops); the smoke test interrupts a single `sleep` instead of a loop, which was flaky for that reason
+
 ## 0.6.3
 
 - fix: `run_command` typed into a program waiting for input (e.g. `Read-Host` started via `send_keys`): the program got the command line as its answer, the command never ran, and the pane stayed `not_started`. Now:

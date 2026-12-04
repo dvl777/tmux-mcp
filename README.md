@@ -55,6 +55,8 @@ psmux starts a pane's first process (pwsh, cmd) in a new process group, which tu
 
 The pwsh helper therefore calls `SetConsoleCtrlHandler(NULL, FALSE)` once, which turns Ctrl+C back on in that pwsh and in everything it starts afterwards. `new_session`, `new_window` and `split_pane` define the helper right away for pwsh panes, so `send_keys keys=["C-c"]` works there before the first `run_command`. In a pwsh pane you created yourself, Ctrl+C starts working after the first `run_command`.
 
+Limitation: in **Git Bash** under ConPTY, Ctrl+C stops the program in front (`sleep`, `ping`), but bash does not always abort the rest of a compound command: a loop or `a; b` may carry on with the next step. The server reports what really happened, `interrupted` or `completed` with the exit code. For something you may need to stop, run a single program rather than a loop.
+
 Limitation: a **cmd.exe** pane started directly by psmux cannot be interrupted. To make it interruptible, run cmd from a pwsh pane (`cmd` typed in pwsh), so it inherits the restored handling.
 
 ## Tools
@@ -85,7 +87,7 @@ First line of the result is a header: `[pane w:0.0 | mode=last | returned 10/312
 | `timeout_ms` | `30000` | max 600000; `0` = start and return |
 | `shell` | `auto` | `pwsh` / `cmd` / `posix` / `fish` |
 | `queue` | `false` | type even if an earlier `run_command` in this pane is still running |
-| `force` | `false` | type even if the cursor line looks like a program asking for input |
+| `force` | `false` | type even if the cursor line looks like a program asking for input. If a program really is waiting, it receives the command line as its answer (risky with y/n or delete questions); prefer answering with `send_keys` or cancelling with Ctrl+C |
 | `max_lines` | `500` | tail of output to return |
 | `unwrap` | `true` | re-join soft-wrapped lines |
 

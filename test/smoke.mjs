@@ -131,7 +131,7 @@ try {
     // --- feedback round 4: a program waiting for input (Read-Host started via send_keys) ---
     await call("send_keys", { target: P, text: '$q = Read-Host "Question"', wait_pattern: "Question", timeout_ms: 10000 });
     out = await call("run_command", { target: P, command: "'should not be typed'" });
-    check("refused while a program waits for input", /not at a shell prompt/.test(out) && /Question/.test(out), out);
+    check("refused while a program waits for input, with force warning", /not at a shell prompt/.test(out) && /Question/.test(out) && /receives the command line as its answer/.test(out), out);
     await call("send_keys", { target: P, text: "answer", wait_idle_ms: 600 });
     out = await call("run_command", { target: P, command: "$q" });
     check("the program got the real answer", outputOf(out).trim() === "answer", out);
@@ -148,6 +148,14 @@ try {
     await call("send_keys", { target: P, text: "b", wait_idle_ms: 600 });
     out = await call("run_command", { target: P, command: "'released'" });
     check("pane released after failed_to_start", outputOf(out).trim() === "released", out);
+
+    // the cleared-input note is reported once, not again by wait_for
+    await call("send_keys", { target: P, text: '"leftover"', enter: false });
+    out = await call("run_command", { target: P, command: "Start-Sleep 2; 'slow'", timeout_ms: 500 });
+    const cid = field(out, "id");
+    const notedFirst = /cleared half-typed input/.test(out);
+    out = await call("wait_for", { target: P, command_id: cid, timeout_ms: 10000 });
+    check("cleared-input note only once", notedFirst && field(out, "status") === "completed" && !/cleared half-typed input/.test(out), out);
 
     // Ctrl+C cancels a queued command that has not started, and frees the pane
     out = await call("run_command", { target: P, command: "Start-Sleep 15; 'A done'", timeout_ms: 800 });
@@ -185,11 +193,21 @@ try {
   check("bash: quoting + exit code", field(out, "exit_code") === "1" && outputOf(out).trim() === "it's", out);
   out = await call("run_command", { target: `${S}:b`, command: "pwd" });
   check("bash: cd persists", /^(\/|[A-Z]:\/)$/.test(outputOf(out).trim()), out);
-  out = await call("run_command", { target: `${S}:b`, command: "for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; done", timeout_ms: 1000 });
+  // A single program: Git Bash under ConPTY does not always abort a compound
+  // command (loop, `a; b`) on Ctrl+C, only the program in front, so the
+  // test uses one long sleep. Depending on how MSYS delivers it, bash either
+  // drops the line (no END marker -> prompt fallback: interrupted) or lets
+  // the wrapper finish with sleep's non-zero status (completed, exit != 0).
+  out = await call("run_command", { target: `${S}:b`, command: "sleep 20", timeout_ms: 1000 });
   const bid = field(out, "id");
   await call("send_keys", { target: `${S}:b`, keys: ["C-c"] });
   out = await call("wait_for", { target: `${S}:b`, command_id: bid, timeout_ms: 8000 });
-  check("bash: Ctrl+C -> interrupted (prompt fallback)", field(out, "status") === "interrupted", out);
+  const bst = field(out, "status");
+  check(
+    "bash: Ctrl+C stops the command and is reported",
+    (bst === "interrupted" || (bst === "completed" && field(out, "exit_code") !== "0")) && Number(field(out, "total_ms")) < 10000,
+    out
+  );
   out = await call("run_command", { target: `${S}:b`, command: "echo after" });
   check("bash: usable after interrupt", outputOf(out).trim() === "after", out);
 
