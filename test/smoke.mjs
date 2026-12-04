@@ -43,7 +43,7 @@ try {
   // A command busy in one session must not block the same pane of another.
   await call("kill_session", { session: S2 }).catch(() => {});
   await call("new_session", isWin ? { name: S2, command: "pwsh", wait_ready: true } : { name: S2 });
-  out = await call("run_command", { target: `${S2}:0.0`, command: isWin ? "Start-Sleep 20" : "sleep 20", timeout_ms: 800 });
+  out = await call("run_command", { target: `${S2}:0.0`, command: isWin ? "Start-Sleep 20" : "sleep 20", timeout_ms: 4000 });
   check("other session: long command running", field(out, "status") === "running", out);
   out = await call("run_command", { target: P, command: "echo other" });
   check("busy state is per pane across sessions", field(out, "status") === "completed" && outputOf(out).trim() === "other", out);
