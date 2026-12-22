@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { randomBytes } from "crypto";
 import { createRequire } from "module";
+import { basename } from "path";
 import {
   captureLines,
   detectTmux,
@@ -41,10 +42,64 @@ const version: string =
     ? __TMUX_MCP_VERSION__
     : (createRequire(import.meta.url)("../package.json") as { version: string }).version;
 
-const DEFAULT_SESSION = process.env.TMUX_MCP_DEFAULT_SESSION ?? null;
 const ALWAYS_USE_TMUX = process.env.TMUX_MCP_ALWAYS_USE === "true";
 
 const tmuxAvailable = await detectTmux();
+
+/**
+ * With TMUX_MCP_ALWAYS_USE every server process (one per agent) owns a session,
+ * so parallel agents never type into each other's pane. The name is fixed at
+ * startup because the server instructions mention it; the session itself is
+ * created by the first tool call, see ensureAgentSession().
+ */
+const AGENT_SESSION = ALWAYS_USE_TMUX ? await agentSessionName() : null;
+
+async function agentSessionName(): Promise<string> {
+  const prefix = process.env.TMUX_MCP_DEFAULT_SESSION || "agent";
+  const project = basename(process.cwd()) || "root";
+  const name = `${prefix}-${project}-${process.pid}`.replace(/[^A-Za-z0-9_-]/g, "_").replace(/^-+/, "");
+  // Sessions outlive their server and pids are reused: never adopt an old one.
+  const taken =
+    tmuxAvailable &&
+    (await tmux("list-sessions", "-F", "#{session_name}").catch(() => "")).split(/\r?\n/).includes(name);
+  return taken ? `${name}-${randomBytes(2).toString("hex")}` : name;
+}
+
+let agentSessionReady: Promise<void> | null = null;
+let agentSessionError: string | null = null;
+
+/**
+ * Create the agent's session once, on the first tool call: a host that never
+ * uses tmux leaves no empty session behind, and the MCP handshake does not
+ * wait for a shell to start. A failure is kept for get_config and retried on
+ * the next call; it does not block tools aimed at other sessions. A session
+ * killed later is not brought back.
+ */
+function ensureAgentSession(): Promise<void> {
+  if (!AGENT_SESSION) return Promise.resolve();
+  const name = AGENT_SESSION;
+  agentSessionReady ??= (async () => {
+    try {
+      await tmux("new-session", "-d", "-s", name, "-c", process.cwd());
+      agentSessionError = null;
+    } catch (err: unknown) {
+      const e = err as { message?: string; stderr?: string };
+      agentSessionError = (e?.stderr?.trim() || e?.message || String(err)).trim();
+      agentSessionReady = null;
+      // stdout is the MCP channel; stderr is the host's server log.
+      console.error(`tmux-mcp: could not create session '${name}': ${agentSessionError}`);
+      return;
+    }
+    try {
+      const pane = (await tmux("display-message", "-p", "-t", name, PANE_FMT)) || `${name}:0.0`;
+      await finishCreate(pane, true, undefined);
+    } catch (err: unknown) {
+      // The session exists; run_command defines the helper itself if needed.
+      console.error(`tmux-mcp: session '${name}' was created, but its shell was not prepared: ${err}`);
+    }
+  })();
+  return agentSessionReady;
+}
 
 function text(s: string) {
   return { content: [{ type: "text" as const, text: s }] };
@@ -57,6 +112,7 @@ async function run(fn: () => Promise<string>) {
     );
   }
   try {
+    await ensureAgentSession();
     return text(await fn());
   } catch (err: unknown) {
     const e = err as { message?: string; stderr?: string };
@@ -90,12 +146,12 @@ const usage = [
   "capture_pane reads the screen or scrollback.",
   "Pick sessions, windows and panes yourself from list_* output; ask the user only when the choice is genuinely ambiguous.",
 ];
-if (ALWAYS_USE_TMUX) {
+if (AGENT_SESSION) {
   usage.push(
     "CRITICAL: Route ALL shell commands through tmux instead of direct Bash.",
-    DEFAULT_SESSION
-      ? `Use run_command in session '${DEFAULT_SESSION}'. Create it with new_session if it does not exist.`
-      : "Use run_command in a tmux session. No default session is configured: ask the user which session to use, or create one with new_session.",
+    `Use run_command with target '${AGENT_SESSION}'. This session is yours alone and is created automatically on the first tool call; do not send commands to other sessions unless the user asks.`,
+    "If its pane is busy and you need another one (a long-running server, a parallel subagent), add a window to the same session with new_window.",
+    "If the session was killed, recreate it with new_session under exactly that name.",
     "Never use the Bash/shell tool for command execution."
   );
 }
@@ -994,7 +1050,7 @@ server.registerTool(
   "get_config",
   {
     description:
-      "Return the tmux-mcp configuration: tmux binary and version, default session, and whether all shell commands must be routed through tmux (alwaysUseTmux). If alwaysUseTmux is true, run shell commands with run_command in the configured session instead of direct Bash.",
+      "Return the tmux-mcp configuration: tmux binary and version, this agent's own session, and whether all shell commands must be routed through tmux (alwaysUseTmux). If alwaysUseTmux is true, run shell commands with run_command in that session instead of direct Bash.",
     inputSchema: {},
     annotations: readOnly,
   },
@@ -1003,13 +1059,12 @@ server.registerTool(
       tmuxAvailable,
       tmuxBin,
       tmuxVersion,
-      defaultSession: DEFAULT_SESSION,
+      defaultSession: AGENT_SESSION,
+      ...(agentSessionError ? { sessionError: agentSessionError } : {}),
       alwaysUseTmux: ALWAYS_USE_TMUX,
       instructions:
-        ALWAYS_USE_TMUX && DEFAULT_SESSION
-          ? `Run shell commands with run_command in session '${DEFAULT_SESSION}' instead of direct Bash. Create the session with new_session if it doesn't exist.`
-          : ALWAYS_USE_TMUX
-          ? "Run shell commands with run_command in tmux. No default session configured — ask the user which session to use."
+        AGENT_SESSION
+          ? `Run shell commands with run_command in session '${AGENT_SESSION}' (yours alone, created on the first tool call) instead of direct Bash. If it was killed, recreate it with new_session under exactly that name.`
           : "Standard mode — use tmux tools when the task needs a terminal session.",
     };
     return text(JSON.stringify(config, null, 2));

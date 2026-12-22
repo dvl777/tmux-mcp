@@ -214,8 +214,22 @@ Same `command` + `args` in the client's MCP config.
 | Variable | Default | Description |
 |---|---|---|
 | `TMUX_MCP_BIN` | `tmux`, then `psmux` | tmux binary name or full path |
-| `TMUX_MCP_DEFAULT_SESSION` | — | session the agent routes commands to when `TMUX_MCP_ALWAYS_USE` is on |
+| `TMUX_MCP_DEFAULT_SESSION` | `agent` | name prefix of the per-agent session when `TMUX_MCP_ALWAYS_USE` is on (see below) |
 | `TMUX_MCP_ALWAYS_USE` | `false` | `"true"` = route all shell commands through `run_command` instead of direct Bash |
+
+### One session per agent
+
+With `TMUX_MCP_ALWAYS_USE=true` every server process, i.e. every agent instance, gets its own session `<prefix>-<project dir>-<pid>` (e.g. `agent-myapp-48213`), started in the directory the host launched the server in. Parallel agents never type into each other's pane. Characters other than ASCII letters, digits, `_` and `-` become `_`.
+
+The session is created by the first tool call that talks to tmux, so an agent that never uses tmux leaves nothing behind. The agent learns the name from the server instructions and `get_config`. Subagents that share one server process also share its session and should open their own window with `new_window`.
+
+Sessions are kept when the agent exits, so you can review them:
+
+```bash
+tmux ls                                 # find agent-<project>-<pid>
+tmux attach -t agent-myapp-48213
+tmux kill-session -t agent-myapp-48213  # when done
+```
 
 ## Security
 

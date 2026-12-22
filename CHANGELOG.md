@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+- **breaking:** with `TMUX_MCP_ALWAYS_USE`, each server process (agent) owns its own session `<prefix>-<project dir>-<pid>`, so parallel agents no longer share a pane. `TMUX_MCP_DEFAULT_SESSION` is now the name prefix (default `agent`), not the name of a shared session. Ported from upstream 0.5.0, with these differences:
+  - the session is created by the first tool call, not at server start: no empty sessions from agents that never use tmux, no startup delay
+  - its shell is prepared like in `new_session` (waits for the prompt, defines the pwsh helper, so Ctrl+C works)
+  - a leftover session with the same name (reused pid) is not adopted; the new one gets a random suffix
+- `get_config`: `defaultSession` is the agent's session; `sessionError` is present if it could not be created
+
 ## 0.6.5
 
 - fix: per-pane state (busy command, helper defined, learned prompts) was keyed by `pane_id`, which psmux numbers per session, so the first pane of every session (`%1`) shared it: a command in `1:0.0` made `0:0.0` "busy", and `__mcp` defined in one counted for the other. Keyed by `session_id` + `pane_id` now

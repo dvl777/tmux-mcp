@@ -248,6 +248,39 @@ try {
 
   out = await call("list_panes", { target: S });
   check("list_panes has targets", out.includes(`"target": "${S}:0.0"`), out);
+
+  // TMUX_MCP_ALWAYS_USE: every server process owns a session, created by its first tool call
+  const agents = [];
+  try {
+    for (const name of ["a", "b"]) {
+      const c = new Client({ name, version: "0" });
+      await c.connect(new StdioClientTransport({
+        command: process.execPath,
+        args: [serverFile],
+        env: { ...process.env, TMUX_MCP_ALWAYS_USE: "true", TMUX_MCP_DEFAULT_SESSION: "mcp smoke" },
+      }));
+      const ask = async (tool, args = {}) =>
+        (await c.callTool({ name: tool, arguments: args })).content.map((x) => x.text).join("\n");
+      agents.push({ c, ask, session: JSON.parse(await ask("get_config")).defaultSession });
+    }
+    const [a, b] = agents;
+    check("agent sessions: prefixed and distinct", agents.every((x) => /^mcp_smoke-[\w-]+-\d+/.test(x.session)) && a.session !== b.session, `${a.session} ${b.session}`);
+    check("agent session name is in the instructions", a.c.getInstructions()?.includes(`'${a.session}'`), a.c.getInstructions());
+    out = await call("list_sessions");
+    check("agent session is not created before it is needed", !out.includes(a.session) && !out.includes(b.session), out);
+    // two calls at once on each agent: the session must be created only once, before both
+    const outs = await Promise.all(agents.flatMap((x, i) => [
+      x.ask("run_command", { target: x.session, command: `echo agent${i}`, timeout_ms: 20000 }),
+      x.ask("list_panes", { target: x.session }),
+    ]));
+    check("agents run in parallel in their own sessions", [0, 1].every((i) => field(outs[i * 2], "status") === "completed" && outputOf(outs[i * 2]).trim() === `agent${i}`), outs.join("\n"));
+    check("concurrent first calls see the session", [0, 1].every((i) => outs[i * 2 + 1].includes(`"${agents[i].session}:`)), outs.join("\n"));
+  } finally {
+    for (const { c, session } of agents) {
+      await call("kill_session", { session });
+      await c.close();
+    }
+  }
 } finally {
   await call("kill_session", { session: S2 }).catch(() => {});
   console.log(await call("kill_session", { session: S }));
